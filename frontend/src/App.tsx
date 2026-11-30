@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Header } from "./components/Header";
 import { SearchWidget } from "./components/SearchWidget";
 import { RouteCard } from "./components/RouteCard";
@@ -28,9 +28,30 @@ export const App: React.FC = () => {
     pickerTarget,
     setPickupLocation,
     setDestLocation,
+    checkBackendStatus,
   } = useMobilityStore();
 
   const [detailModalRoute, setDetailModalRoute] = useState<RouteOption | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let timerId: number | undefined;
+    let attempts = 0;
+
+    const ping = async () => {
+      const online = await checkBackendStatus(controller.signal);
+      if (!online && !controller.signal.aborted && attempts < 10) {
+        attempts += 1;
+        timerId = window.setTimeout(ping, 3000);
+      }
+    };
+
+    void ping();
+    return () => {
+      controller.abort();
+      if (timerId !== undefined) window.clearTimeout(timerId);
+    };
+  }, [checkBackendStatus]);
 
   return (
     <div className="min-h-screen bg-[#f8fafc] text-slate-800 flex flex-col font-sans selection:bg-teal-500 selection:text-white">

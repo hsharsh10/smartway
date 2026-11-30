@@ -8,7 +8,7 @@ import {
   StandardizedLocation,
   BusRouteDetail,
 } from "../types";
-import { searchRoutes } from "../api/client";
+import { checkBackendHealth, searchRoutes } from "../api/client";
 import { generateSampleRoutes } from "../services/sampleRoutes";
 import { fetchOlaLiveDirections } from "../services/olaMaps";
 
@@ -90,6 +90,7 @@ interface MobilityState {
   clearSearch: () => void;
   loadSampleRoute: (sample?: "connaught_karol" | "cp_cybercity") => void;
   fetchLiveGoogleData: () => Promise<void>;
+  checkBackendStatus: (signal?: AbortSignal) => Promise<boolean>;
 }
 
 const defaultQuery: SearchRequest = {
@@ -484,5 +485,14 @@ export const useMobilityStore = create<MobilityState>((set, get) => ({
         error: "Offline demo — illustrative estimates. Demo fares are not live provider quotes.",
       });
     }
+  },
+
+  checkBackendStatus: async (signal?: AbortSignal) => {
+    const online = await checkBackendHealth(signal);
+    if (signal?.aborted) return false;
+    set((state) => ({
+      liveData: { ...state.liveData, backendOnline: online },
+    }));
+    return online;
   },
 }));

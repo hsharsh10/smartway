@@ -75,3 +75,15 @@ export const getBusRouteDetail = async (
   );
   return response.data;
 };
+
+export const checkBackendHealth = async (signal?: AbortSignal): Promise<boolean> => {
+  try {
+    const response = await api.get<{ status?: string }>("/health", {
+      timeout: 5000,
+      signal,
+    });
+    return response.status >= 200 && response.status < 300;
+  } catch {
+    return false;
+  }
+};
