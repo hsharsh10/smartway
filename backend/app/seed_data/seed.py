@@ -5,6 +5,8 @@ from backend.app.models.models import (
     TransitStation, BusStop, TransitFareRule,
     MobilityProvider, ProviderVehicleCategory, FareObservation, UserPreference
 )
+from backend.app.services.pricing_service import normalize_observation_timestamp
+from backend.app.provenance import FareClassification, VerificationStatus
 import random
 from datetime import datetime, timedelta
 
@@ -288,7 +290,12 @@ def seed_database():
                     is_weekend=is_weekend,
                     is_peak_hour=is_peak,
                     source="OBSERVED",
-                    recorded_at=now - timedelta(hours=random.randint(1, 300))
+                    classification=FareClassification.SYNTHETIC_CALIBRATION.value,
+                    verification_status=VerificationStatus.UNREVIEWED.value,
+                    ingested_at=normalize_observation_timestamp(now),
+                    recorded_at=normalize_observation_timestamp(
+                        now - timedelta(hours=random.randint(1, 300))
+                    ),
                 )
                 observations.append(obs)
 

@@ -115,6 +115,8 @@ export const LocationSearchInput: React.FC<Props> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const searchAbortRef = useRef<AbortController | null>(null);
+  const searchRequestRef = useRef(0);
 
   // Load recents on mount
   useEffect(() => {
@@ -138,8 +140,10 @@ export const LocationSearchInput: React.FC<Props> = ({
     setGpsError(null);
 
     if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    searchAbortRef.current?.abort();
+    const requestId = ++searchRequestRef.current;
 
-    if (text.trim().length < 1) {
+    if (text.trim().length < 3) {
       setSuggestions([]);
       setIsLoading(false);
       return;
@@ -149,19 +153,22 @@ export const LocationSearchInput: React.FC<Props> = ({
     setIsOpen(true);
 
     debounceTimerRef.current = setTimeout(async () => {
+      searchAbortRef.current = new AbortController();
       try {
         const results = await locationService.searchPlaces(
           text,
           viewportLat,
-          viewportLon
+          viewportLon,
+          "in",
+          searchAbortRef.current.signal
         );
-        setSuggestions(results);
-      } catch {
-        setSuggestions([]);
+        if (requestId === searchRequestRef.current) setSuggestions(results);
+      } catch (error) {
+        if (!(error instanceof DOMException) && requestId === searchRequestRef.current) setSuggestions([]);
       } finally {
-        setIsLoading(false);
+        if (requestId === searchRequestRef.current) setIsLoading(false);
       }
-    }, 260);
+    }, 450);
   };
 
   // ─── Handle Enter Key to select top result or auto-resolve ─────────────────

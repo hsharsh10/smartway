@@ -11,6 +11,7 @@ import {
   Bike,
 } from "lucide-react";
 import { RouteOption, RouteSegment, ModeType } from "../types";
+import { confidenceLabel, fareLabel, geometryLabel, hasFareBand, isEstimatedFare } from "../utils/pricingTransparency";
 
 interface Props {
   route: RouteOption | null;
@@ -70,7 +71,9 @@ export const RouteDetailModal: React.FC<Props> = ({ route, onClose }) => {
               <div className="text-[11px] text-slate-500">Total Fare</div>
               <div className="text-xl font-bold text-slate-900 mt-0.5">₹{Math.round(route.total_fare_inr)}</div>
               <div className="text-[10px] text-slate-400 font-mono">
-                ₹{Math.round(route.fare_estimate.range_min)}–₹{Math.round(route.fare_estimate.range_max)}
+                {hasFareBand(route.fare_estimate)
+                  ? `₹${Math.round(route.fare_estimate.range_min!)}–₹${Math.round(route.fare_estimate.range_max!)}`
+                  : "Indicative band unavailable"}
               </div>
             </div>
 
@@ -102,14 +105,17 @@ export const RouteDetailModal: React.FC<Props> = ({ route, onClose }) => {
             <div className="flex items-center justify-between">
               <span className="font-semibold text-teal-900 flex items-center gap-1.5">
                 <ShieldCheck className="w-4 h-4 text-teal-700" />
-                Baseline Fare Formula & Regulatory Slabs
+                Pricing provenance
               </span>
               <span className="px-2 py-0.5 rounded bg-teal-100 text-teal-800 text-[10px] font-mono">
-                {route.fare_estimate.source}
+                {fareLabel(route.fare_estimate)}
               </span>
             </div>
             <p className="text-teal-800 text-[11px] leading-relaxed m-0">
-              {route.fare_estimate.data_freshness_desc}. Fares follow official Delhi Government transit tariffs and distance formulas.
+              {route.fare_estimate.data_freshness_desc || "Pricing provenance is unavailable"}.{" "}
+              {isEstimatedFare(route.fare_estimate)
+                ? "Provider fares are indicative and are not guaranteed live quotes."
+                : "This fare source is reported by the backend."}
             </p>
           </div>
 
@@ -149,10 +155,17 @@ export const RouteDetailModal: React.FC<Props> = ({ route, onClose }) => {
                         {seg.instructions || `${seg.start_location?.name || seg.from_name} → ${seg.end_location?.name || seg.to_name}`}
                       </p>
 
-                      <div className="flex items-center gap-3 text-[11px] text-slate-400 pt-1">
+                      <div className="flex items-center gap-3 text-[11px] text-slate-400 pt-1 flex-wrap">
+                        {seg.mode !== "WALK" && seg.fare_estimate && (
+                          <span className="text-teal-700">
+                            {fareLabel(seg.fare_estimate)} · {confidenceLabel(seg.fare_estimate)}
+                            {hasFareBand(seg.fare_estimate) && ` · ₹${Math.round(seg.fare_estimate.range_min!)}–₹${Math.round(seg.fare_estimate.range_max!)}`}
+                          </span>
+                        )}
                         <span>
                           {seg.distance_meters ? `${(seg.distance_meters / 1000).toFixed(2)} km` : `${seg.distance_km ?? 0} km`}
                         </span>
+                        {geometryLabel(seg.geometry_source) && <span>{geometryLabel(seg.geometry_source)}</span>}
                         <span>•</span>
                         <span>
                           {Math.round(seg.duration_seconds ? seg.duration_seconds / 60 : (seg.duration_min ?? 0))} mins travel

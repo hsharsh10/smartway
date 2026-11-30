@@ -13,21 +13,26 @@ import {
   Navigation,
   ArrowRight,
   Info,
+  AlertTriangle,
+  Activity,
 } from "lucide-react";
 import { RouteOption, RouteLeg, ModeType } from "../types";
+import { confidenceLabel, fareLabel, hasFareBand, isEstimatedFare } from "../utils/pricingTransparency";
 
 interface Props {
   route: RouteOption;
   isSelected: boolean;
   onSelect: () => void;
   onOpenDetails?: () => void;
+  departureTime?: string;
 }
 
-export const RouteCard: React.FC<Props> = ({
+export const RouteCard: React.FC<Props> = React.memo(({
   route,
   isSelected,
   onSelect,
   onOpenDetails,
+  departureTime = "12:39",
 }) => {
   const [isBreakdownOpen, setIsBreakdownOpen] = useState(false);
 
@@ -72,6 +77,40 @@ export const RouteCard: React.FC<Props> = ({
   const legs: RouteLeg[] =
     route.legs && route.legs.length > 0 ? route.legs : route.segments || [];
 
+  // Compute departure and arrival times
+  const computeDepartureArrival = () => {
+    if (route.departure_time && route.arrival_time) {
+      return {
+        departs: route.departure_time,
+        arrives: route.arrival_time,
+      };
+    }
+    try {
+      const parts = departureTime.split(":");
+      const h = parseInt(parts[0], 10) || 12;
+      const m = parseInt(parts[1], 10) || 39;
+      const dur = Math.round(route.total_journey_duration_min ?? route.total_duration_min ?? 0);
+      const totalMinutes = h * 60 + m + dur;
+      const arrHours = Math.floor(totalMinutes / 60) % 24;
+      const arrMins = totalMinutes % 60;
+      const format12h = (hours: number, mins: number) => {
+        const period = hours >= 12 ? "pm" : "am";
+        const h12 = hours % 12 === 0 ? 12 : hours % 12;
+        const padH = h12 < 10 ? `0${h12}` : `${h12}`;
+        const padM = mins < 10 ? `0${mins}` : `${mins}`;
+        return `${padH}:${padM} ${period}`;
+      };
+      return {
+        departs: format12h(h, m),
+        arrives: format12h(arrHours, arrMins),
+      };
+    } catch {
+      return { departs: "12:39 pm", arrives: "01:08 pm" };
+    }
+  };
+
+  const times = computeDepartureArrival();
+
   // Route statistics strictly calculated from legs / standardized fields
   const walkingMeters = Math.round(
     route.walking_distance_meters ??
@@ -112,11 +151,27 @@ export const RouteCard: React.FC<Props> = ({
   const fareDiff = Math.round(totalFare - directCabFare);
 
   // Confidence & Source info
-  const confidence = route.fare_estimate?.confidence || "Medium";
-  const sourceDesc =
-    route.fare_estimate?.data_freshness_desc ||
-    route.fare_estimate?.source ||
-    "Official transit network & tariff model";
+  const confidence = confidenceLabel(route.fare_estimate);
+  const sourceLabel = fareLabel(route.fare_estimate);
+  const sourceDesc = route.fare_estimate?.data_freshness_desc || "Provenance not available";
+  const estimatedComparison = isEstimatedFare(route.fare_estimate);
+  const hasKnownFare =
+    legs.some((leg) =>
+      leg.mode !== "WALK" && (leg.fare ?? leg.fare_inr ?? 0) > 0
+    ) || (route.total_estimated_fare ?? route.total_fare_inr ?? 0) > 0;
+
+  // Traffic / Congestion Ratio (from backend fare_estimate.details or road legs)
+  const rawCR = route.fare_estimate?.details?.congestion_ratio;
+  const roadLegs = legs.filter((l) => ["CAB", "AUTO", "BIKE", "BUS"].includes(l.mode));
+  const computedCR = (() => {
+    if (typeof rawCR === "number" && !Number.isNaN(rawCR)) return rawCR;
+    if (roadLegs.length === 0) return null;
+    const roadDistKm = roadLegs.reduce((s, l) => s + (l.distance_meters || (l.distance_km || 0) * 1000), 0) / 1000;
+    const roadDurMin = roadLegs.reduce((s, l) => s + (l.duration_seconds || (l.duration_min || 0) * 60), 0) / 60;
+    if (roadDistKm <= 0) return null;
+    const freeFlowMin = Math.max(1.0, (roadDistKm / 36.0) * 60.0);
+    return Math.min(3.5, Math.max(0.8, roadDurMin / freeFlowMin));
+  })();
 
   return (
     <div
@@ -144,7 +199,15 @@ export const RouteCard: React.FC<Props> = ({
                 ⭐ Recommended
               </span>
             )}
+            {legs.some((leg) => leg.mode === "METRO") && (
+              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-50 text-blue-800 border border-blue-200">
+                Estimated Metro Journey
+              </span>
+            )}
           </div>
+          <p className="text-xs sm:text-sm text-slate-500 mt-1 m-0">
+            Departs {times.departs} · Arrives {times.arrives}
+          </p>
         </div>
 
         {/* View Details modal launcher */}
@@ -168,8 +231,13 @@ export const RouteCard: React.FC<Props> = ({
             EST. FARE
           </span>
           <span className="text-2xl sm:text-3xl font-extrabold text-slate-900 tracking-tight leading-none mt-1 block">
-            ₹{totalFare}
+            {hasKnownFare ? `₹${totalFare}` : "Unavailable"}
           </span>
+          {hasFareBand(route.fare_estimate) && (
+            <span className="text-[10px] text-slate-500 block mt-1">
+              ₹{Math.round(route.fare_estimate.range_min!)}–₹{Math.round(route.fare_estimate.range_max!)} indicative band
+            </span>
+          )}
         </div>
 
         <div>
@@ -246,7 +314,7 @@ export const RouteCard: React.FC<Props> = ({
           </p>
         ) : fareDiff < 0 ? (
           <p className="text-xs sm:text-sm font-medium text-emerald-700 m-0">
-            About ₹{Math.abs(fareDiff)} cheaper than the direct cab (Save {Math.round((Math.abs(fareDiff) / directCabFare) * 100)}%)
+            {estimatedComparison ? "Estimated savings: " : "About "}₹{Math.abs(fareDiff)} cheaper than the direct cab ({estimatedComparison ? "indicative fares" : `Save ${Math.round((Math.abs(fareDiff) / directCabFare) * 100)}%`})
           </p>
         ) : (
           <p className="text-xs sm:text-sm font-medium text-slate-600 m-0">
@@ -255,14 +323,39 @@ export const RouteCard: React.FC<Props> = ({
         )}
       </div>
 
-      {/* Confidence Pill / Badge & Source */}
+      {/* Confidence Pill / Badge & Source + Live Traffic Status */}
       <div className="flex items-center gap-2 flex-wrap">
         <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] sm:text-xs font-medium text-slate-700 bg-slate-100 border border-slate-200">
           <ShieldCheck className="w-3.5 h-3.5 text-teal-600" />
-          <span>{confidence} confidence</span>
+          <span>{confidence}</span>
           <span className="text-slate-400">•</span>
-          <span className="text-slate-600 truncate max-w-[280px]">{sourceDesc}</span>
+          <span className="text-slate-600 truncate max-w-[280px]">{sourceLabel}</span>
         </span>
+        {computedCR !== null && (
+          <span
+            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] sm:text-xs font-semibold border ${
+              computedCR >= 1.4
+                ? "bg-rose-50 text-rose-700 border-rose-200"
+                : computedCR >= 1.15
+                ? "bg-amber-50 text-amber-800 border-amber-200"
+                : "bg-emerald-50 text-emerald-700 border-emerald-200"
+            }`}
+            title={`Congestion Ratio: ${computedCR.toFixed(2)}x vs 36 km/h free-flow`}
+          >
+            {computedCR >= 1.4 ? (
+              <AlertTriangle className="w-3.5 h-3.5 text-rose-600" />
+            ) : (
+              <Activity className="w-3.5 h-3.5" />
+            )}
+            <span>
+              {computedCR >= 1.4
+                ? `Heavy Traffic (${computedCR.toFixed(2)}x)`
+                : computedCR >= 1.15
+                ? `Moderate Traffic (${computedCR.toFixed(2)}x)`
+                : `Clear Traffic (${computedCR.toFixed(2)}x)`}
+            </span>
+          </span>
+        )}
       </div>
 
       {/* Vehicle / Mode Chips */}
@@ -426,8 +519,26 @@ export const RouteCard: React.FC<Props> = ({
                               )}
                             </div>
                           )}
+                          {leg.vehicle_or_transit_details.line_segments && (
+                            <div className="space-y-0.5">
+                              {leg.vehicle_or_transit_details.line_segments.map((segment: any, segmentIndex: number) => (
+                                <div key={segmentIndex} className="text-slate-700">
+                                  <span className="font-semibold">{segment.line} Line:</span>{" "}
+                                  {segment.stations?.join(" → ") || `${segment.from} → ${segment.to}`}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          {leg.vehicle_or_transit_details.interchange_stations?.length > 0 && (
+                            <div>
+                              Interchanges: {leg.vehicle_or_transit_details.interchange_stations.join(", ")}
+                            </div>
+                          )}
+                          {leg.vehicle_or_transit_details.duration_status && (
+                            <div>Travel estimate: {leg.vehicle_or_transit_details.duration_status}</div>
+                          )}
                           {leg.vehicle_or_transit_details.bus_route && (
-                            <div className="flex items-center gap-1.5 pt-0.5">
+                            <div className="flex items-center gap-1.5 pt-0.5 flex-wrap">
                               <span
                                 className="w-2.5 h-2.5 rounded-full inline-block shrink-0"
                                 style={{ backgroundColor: color }}
@@ -435,6 +546,11 @@ export const RouteCard: React.FC<Props> = ({
                               <span className="font-semibold text-slate-800">
                                 Bus No. {leg.vehicle_or_transit_details.bus_no || leg.vehicle_or_transit_details.bus_route.replace(/^Route\s*/i, "")}
                               </span>
+                              {leg.vehicle_or_transit_details.boarding_stop && (
+                                <span className="text-slate-600">
+                                  · Boarding: {leg.vehicle_or_transit_details.boarding_stop} → {leg.vehicle_or_transit_details.destination_stop}
+                                </span>
+                              )}
                               {leg.vehicle_or_transit_details.interchange_terminal && (
                                 <span className="text-slate-500 text-[10px]">
                                   (Towards {leg.vehicle_or_transit_details.interchange_terminal.split("/")[0].trim()})
@@ -462,8 +578,8 @@ export const RouteCard: React.FC<Props> = ({
 
       {/* Footnote */}
       <p className="text-[11px] text-slate-400 mt-2 m-0">
-        Source: {sourceDesc}
+        {sourceLabel}: {sourceDesc}. Depart: {times.departs} · Arrive: {times.arrives}.
       </p>
     </div>
   );
-};
+});

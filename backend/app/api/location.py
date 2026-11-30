@@ -56,5 +56,16 @@ def reverse_geocode_coordinates(
             db=db,
             source=payload.source
         )
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except Exception:
+        raise HTTPException(status_code=503, detail="Reverse geocoding is temporarily unavailable") from None
+
+
+@router.post("/geocode", response_model=List[StandardizedLocation])
+def geocode_address(payload: GeocodeRequest):
+    """Forward geocode an address using the configured location provider."""
+    try:
+        return geocoding_service.geocode_address(payload.address)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Reverse geocoding error: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Geocoding error: {str(e)}")

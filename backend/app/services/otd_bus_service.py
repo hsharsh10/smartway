@@ -5,6 +5,8 @@ import logging
 import urllib.request
 from typing import List, Dict, Any, Optional
 
+from backend.app.config import settings
+
 logger = logging.getLogger("gatimarg.transit.otd")
 
 # -----------------------------------------------------------------------------
@@ -12,16 +14,18 @@ logger = logging.getLogger("gatimarg.transit.otd")
 # Provides live GPS tracking of 3,700+ DTC & Cluster buses across Delhi NCR.
 # Endpoint: https://otd.delhi.gov.in/api/realtime/VehiclePositions.pb
 # -----------------------------------------------------------------------------
-OTD_DELHI_API_KEY = os.getenv(
-    "OTD_DELHI_API_KEY",
-    "2fCK9ablX7HotrJtpki3OWgWKLtMKRL6"
+OTD_DELHI_API_KEY = (
+    settings.dtc_api_key
+    or os.getenv("OTD_DELHI_API_KEY", "2fCK9ablX7HotrJtpki3OWgWKLtMKRL6").strip()
 )
-OTD_VEHICLE_POSITIONS_URL = f"https://otd.delhi.gov.in/api/realtime/VehiclePositions.pb?key={OTD_DELHI_API_KEY}"
+OTD_VEHICLE_POSITIONS_URL = f"{settings.dtc_realtime_base_url}?key={OTD_DELHI_API_KEY}"
 
 # In-memory cache to respect API rates and serve sub-millisecond responses
 _LIVE_BUSES_CACHE: List[Dict[str, Any]] = []
 _LAST_FETCH_TIMESTAMP: float = 0.0
+_LAST_FAIL_TIMESTAMP: float = 0.0
 _CACHE_TTL_SECONDS: float = 45.0  # Freshness window for real-time bus positions
+_FAIL_BACKOFF_SECONDS: float = 30.0
 
 
 def _haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -45,17 +49,22 @@ class OTDBusService:
 
     def __init__(self, api_key: Optional[str] = None):
         self.api_key = api_key or OTD_DELHI_API_KEY
-        self.url = f"https://otd.delhi.gov.in/api/realtime/VehiclePositions.pb?key={self.api_key}"
+        self.url = f"{settings.dtc_realtime_base_url}?key={self.api_key}"
 
     def fetch_live_bus_positions(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
         """
         Fetches and decodes the latest real-time VehiclePositions feed from OTD Delhi.
         Caches results for 45 seconds to maximize throughput and minimize network latency.
         """
-        global _LIVE_BUSES_CACHE, _LAST_FETCH_TIMESTAMP
+        global _LIVE_BUSES_CACHE, _LAST_FETCH_TIMESTAMP, _LAST_FAIL_TIMESTAMP
+        if not settings.dtc_realtime_enabled or not self.api_key:
+            return []
+
         now = time.time()
 
         if not force_refresh and _LIVE_BUSES_CACHE and (now - _LAST_FETCH_TIMESTAMP < _CACHE_TTL_SECONDS):
+            return _LIVE_BUSES_CACHE
+        if not force_refresh and _LAST_FAIL_TIMESTAMP and (now - _LAST_FAIL_TIMESTAMP < _FAIL_BACKOFF_SECONDS):
             return _LIVE_BUSES_CACHE
 
         try:
@@ -66,7 +75,7 @@ class OTDBusService:
                 self.url,
                 headers={"User-Agent": "GatiMargDelhiTransitClient/2.0"}
             )
-            with urllib.request.urlopen(req, timeout=12) as response:
+            with urllib.request.urlopen(req, timeout=max(4.0, settings.provider_timeout_seconds)) as response:
                 content = response.read()
 
             feed.ParseFromString(content)
@@ -101,6 +110,7 @@ class OTDBusService:
             return vehicles
 
         except Exception as e:
+            _LAST_FAIL_TIMESTAMP = now
             logger.warning(f"Failed to fetch live bus positions from OTD Delhi: {e}")
             # If fetch fails, return existing cache rather than failing
             return _LIVE_BUSES_CACHE

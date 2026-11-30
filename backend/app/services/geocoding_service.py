@@ -1,6 +1,6 @@
-import os
 import json
 import logging
+import math
 import urllib.request
 import urllib.parse
 from typing import List, Optional, Tuple, Dict, Any
@@ -8,11 +8,9 @@ from sqlalchemy.orm import Session
 
 from backend.app.schemas.schemas import StandardizedLocation, LocationSource
 from backend.app.models.models import TransitStation, BusStop
+from backend.app.services.ola_maps_adapter import OlaMapsAuthenticationError, OlaMapsError, ola_maps_adapter
 
 logger = logging.getLogger("gatimarg.geocoding")
-
-GOOGLE_MAPS_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "AIzaSyCqh4jRK4ZKwsmHn7PyNLYlAf0UbGxlnjI")
-OLA_MAPS_KEY = os.getenv("OLA_MAPS_API_KEY", "C5OsY3W874iSu9UMcfar29kbNXPX4CyZotfvRdye")
 
 # In-memory LRU cache for geocoding
 _GEOCODE_CACHE: Dict[str, Dict[str, Any]] = {}
@@ -54,6 +52,67 @@ VERIFIED_LOCAL_HUBS = [
     }
 ]
 
+
+def _valid_coordinates(latitude: Any, longitude: Any) -> bool:
+    try:
+        return (
+            isinstance(latitude, (int, float))
+            and isinstance(longitude, (int, float))
+            and not isinstance(latitude, bool)
+            and not isinstance(longitude, bool)
+            and math.isfinite(float(latitude))
+            and math.isfinite(float(longitude))
+            and -90.0 <= float(latitude) <= 90.0
+            and -180.0 <= float(longitude) <= 180.0
+        )
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _coordinate_pair(value: Any) -> Optional[Tuple[float, float]]:
+    if not isinstance(value, dict):
+        return None
+    candidates = [value]
+    for key in ("geometry", "location", "position"):
+        nested = value.get(key)
+        if isinstance(nested, dict):
+            candidates.append(nested)
+            if isinstance(nested.get("location"), dict):
+                candidates.append(nested["location"])
+    for candidate in candidates:
+        latitude = candidate.get("lat", candidate.get("latitude"))
+        longitude = candidate.get("lng", candidate.get("lon", candidate.get("longitude")))
+        if _valid_coordinates(latitude, longitude):
+            return float(latitude), float(longitude)
+    return None
+
+
+def _provider_records(payload: Any, keys: Tuple[str, ...]) -> List[Dict[str, Any]]:
+    if isinstance(payload, list):
+        return [item for item in payload if isinstance(item, dict)]
+    if not isinstance(payload, dict):
+        return []
+    for key in keys:
+        value = payload.get(key)
+        if isinstance(value, list):
+            return [item for item in value if isinstance(item, dict)]
+        if isinstance(value, dict):
+            return [value]
+    return [payload]
+
+
+def _provider_text(record: Dict[str, Any]) -> str:
+    for key in ("description", "formatted_address", "address", "name", "display_name"):
+        value = record.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    structured = record.get("structured_formatting")
+    if isinstance(structured, dict):
+        value = structured.get("main_text")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
 class GeocodingService:
     def __init__(self):
         self.user_agent = "GatiMargMobilityOptimizer/2.0 (contact: admin@gatimarg.in)"
@@ -74,28 +133,43 @@ class GeocodingService:
     ) -> StandardizedLocation:
         """
         Reverse geocodes arbitrary (lat, lon) coordinates into a human-readable address.
-        Strategy:
-          1. Check memory cache.
-          2. Try Google Geocoding API if key is valid.
-          3. Try OpenStreetMap Nominatim API (100% free, real-time, global).
-          4. Fallback to nearest database landmark / metro station.
+        Strategy: Ola Maps, then valid non-Google fallbacks.
         """
         if not self.validate_coordinates(lat, lon):
-            return StandardizedLocation(
-                name="Invalid Location",
-                formatted_address="Coordinates out of valid geographic range",
-                latitude=lat,
-                longitude=lon,
-                source=source,
-                accuracy_meters=0
-            )
+            raise ValueError("Coordinates must be finite and within geographic bounds")
 
         cache_key = f"{round(lat, 5)},{round(lon, 5)}"
         if cache_key in _GEOCODE_CACHE:
             cached = _GEOCODE_CACHE[cache_key]
-            return StandardizedLocation(**cached, source=source)
+            return StandardizedLocation(**{**cached, "source": source, "latitude": lat, "longitude": lon})
 
-        # 0. Check verified local hubs within physical proximity
+        # Ola Maps is primary when configured. Provider coordinates are not
+        # used to replace the user-selected reverse-geocode coordinates.
+        if ola_maps_adapter.is_configured:
+            try:
+                payload = ola_maps_adapter.reverse_geocode(f"{lat},{lon}")
+                records = _provider_records(payload, ("results", "data"))
+                if records:
+                    record = records[0]
+                    address = _provider_text(record)
+                    if address:
+                        loc_obj = {
+                            "place_id": record.get("place_id"),
+                            "name": address.split(",")[0].strip() or "Location",
+                            "formatted_address": address,
+                            "latitude": float(lat),
+                            "longitude": float(lon),
+                            "source": source.value,
+                            "accuracy_meters": None,
+                        }
+                        _GEOCODE_CACHE[cache_key] = loc_obj
+                        return StandardizedLocation(**loc_obj)
+            except OlaMapsAuthenticationError:
+                raise
+            except OlaMapsError as exc:
+                logger.debug("Ola Maps reverse geocode unavailable: %s", type(exc).__name__)
+
+        # Check verified local hubs only after the configured provider.
         for hub in VERIFIED_LOCAL_HUBS:
             d_lat = (lat - hub["latitude"]) * 111000
             d_lon = (lon - hub["longitude"]) * 111000 * 0.877
@@ -105,65 +179,15 @@ class GeocodingService:
                     "place_id": f"verified_{round(hub['latitude'], 4)}_{round(hub['longitude'], 4)}",
                     "name": hub["name"],
                     "formatted_address": hub["formatted_address"],
-                    "latitude": round(lat, 6),
-                    "longitude": round(lon, 6),
+                    "latitude": lat,
+                    "longitude": lon,
                     "source": source.value,
-                    "accuracy_meters": max(5, round(dist_m))
+                    "accuracy_meters": None
                 }
                 _GEOCODE_CACHE[cache_key] = loc_obj
                 return StandardizedLocation(**loc_obj)
 
-        # 1. Try Google Geocoding API
-        if GOOGLE_MAPS_KEY:
-            try:
-                g_url = f"https://maps.googleapis.com/maps/api/geocode/json?latlng={lat},{lon}&key={GOOGLE_MAPS_KEY}"
-                req = urllib.request.Request(g_url, headers={"User-Agent": self.user_agent})
-                with urllib.request.urlopen(req, timeout=3) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    if data.get("status") == "OK" and data.get("results"):
-                        first = data["results"][0]
-                        name = first.get("address_components", [{}])[0].get("long_name") or first.get("formatted_address", "").split(",")[0]
-                        loc_obj = {
-                            "place_id": first.get("place_id"),
-                            "name": name,
-                            "formatted_address": first.get("formatted_address", ""),
-                            "latitude": round(lat, 6),
-                            "longitude": round(lon, 6),
-                            "source": source.value,
-                            "accuracy_meters": 10
-                        }
-                        _GEOCODE_CACHE[cache_key] = loc_obj
-                        return StandardizedLocation(**loc_obj)
-            except Exception as e:
-                logger.debug(f"Google reverse geocode skipped: {e}")
-
-        # 1.5 Try Ola Maps Reverse Geocoding (high-precision Indian address data)
-        if OLA_MAPS_KEY:
-            try:
-                ola_url = f"https://api.olamaps.io/places/v1/reverse-geocode?latlng={lat},{lon}&api_key={OLA_MAPS_KEY}"
-                req = urllib.request.Request(ola_url, headers={"User-Agent": self.user_agent})
-                with urllib.request.urlopen(req, timeout=3.0) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    results = data.get("results", [])
-                    if results:
-                        first = results[0]
-                        formatted = first.get("formatted_address", "")
-                        name = first.get("name") or formatted.split(",")[0]
-                        loc_obj = {
-                            "place_id": first.get("place_id") or f"ola_{round(lat, 5)}_{round(lon, 5)}",
-                            "name": name,
-                            "formatted_address": formatted,
-                            "latitude": round(lat, 6),
-                            "longitude": round(lon, 6),
-                            "source": source.value,
-                            "accuracy_meters": int(first.get("distance_meters") or 10)
-                        }
-                        _GEOCODE_CACHE[cache_key] = loc_obj
-                        return StandardizedLocation(**loc_obj)
-            except Exception as e:
-                logger.debug(f"Ola reverse geocode skipped: {e}")
-
-        # 2. Try OpenStreetMap Nominatim API
+        # OpenStreetMap Nominatim is a valid non-Google fallback.
         try:
             nom_url = f"https://nominatim.openstreetmap.org/reverse?lat={lat}&lon={lon}&format=json&addressdetails=1"
             req = urllib.request.Request(nom_url, headers={"User-Agent": self.user_agent})
@@ -209,10 +233,10 @@ class GeocodingService:
                     "place_id": str(data.get("osm_id", "")),
                     "name": name,
                     "formatted_address": display_name,
-                    "latitude": round(lat, 6),
-                    "longitude": round(lon, 6),
+                    "latitude": lat,
+                    "longitude": lon,
                     "source": source.value,
-                    "accuracy_meters": 15
+                    "accuracy_meters": None
                 }
                 _GEOCODE_CACHE[cache_key] = loc_obj
                 return StandardizedLocation(**loc_obj)
@@ -237,10 +261,10 @@ class GeocodingService:
                         "place_id": f"metro_{nearest.id}",
                         "name": name,
                         "formatted_address": addr,
-                        "latitude": round(lat, 6),
-                        "longitude": round(lon, 6),
+                        "latitude": lat,
+                        "longitude": lon,
                         "source": source.value,
-                        "accuracy_meters": round(min_dist * 1000)
+                        "accuracy_meters": None
                     }
                     _GEOCODE_CACHE[cache_key] = loc_obj
                     return StandardizedLocation(**loc_obj)
@@ -251,11 +275,78 @@ class GeocodingService:
         return StandardizedLocation(
             name=f"Location ({round(lat, 4)}, {round(lon, 4)})",
             formatted_address=f"Geographic point at {round(lat, 6)}, {round(lon, 6)}",
-            latitude=round(lat, 6),
-            longitude=round(lon, 6),
+            latitude=lat,
+            longitude=lon,
             source=source,
-            accuracy_meters=20
+            accuracy_meters=None
         )
+
+    def geocode_address(self, address: str) -> List[StandardizedLocation]:
+        """Forward geocode an address without replacing coordinates implicitly."""
+        clean_address = address.strip() if isinstance(address, str) else ""
+        if not clean_address:
+            return []
+
+        if ola_maps_adapter.is_configured:
+            try:
+                payload = ola_maps_adapter.geocode(clean_address)
+                results = []
+                for record in _provider_records(payload, ("results", "data")):
+                    coords = _coordinate_pair(record)
+                    text = _provider_text(record)
+                    if coords is None or not text:
+                        continue
+                    latitude, longitude = coords
+                    place_id = record.get("place_id") or record.get("placeId")
+                    results.append(StandardizedLocation(
+                        place_id=str(place_id) if place_id else None,
+                        name=text.split(",")[0].strip() or text,
+                        formatted_address=text,
+                        latitude=latitude,
+                        longitude=longitude,
+                        source=LocationSource.MANUAL_ADDRESS,
+                        accuracy_meters=None,
+                    ))
+                if results:
+                    return results[:10]
+            except OlaMapsError as exc:
+                logger.debug("Ola Maps forward geocode unavailable: %s", type(exc).__name__)
+
+        # Valid non-Google fallback for forward geocoding.
+        try:
+            encoded = urllib.parse.quote(clean_address)
+            url = (
+                "https://nominatim.openstreetmap.org/search?"
+                f"q={encoded}&format=json&addressdetails=1&limit=5&countrycodes=in"
+            )
+            req = urllib.request.Request(url, headers={"User-Agent": self.user_agent})
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            results = []
+            for record in payload if isinstance(payload, list) else []:
+                try:
+                    latitude = float(record.get("lat"))
+                    longitude = float(record.get("lon"))
+                except (TypeError, ValueError):
+                    continue
+                if not _valid_coordinates(latitude, longitude):
+                    continue
+                text = record.get("display_name")
+                if not isinstance(text, str) or not text.strip():
+                    continue
+                results.append(StandardizedLocation(
+                    place_id=str(record.get("osm_id")) if record.get("osm_id") else None,
+                    name=text.split(",")[0].strip(),
+                    formatted_address=text,
+                    latitude=latitude,
+                    longitude=longitude,
+                    source=LocationSource.MANUAL_ADDRESS,
+                    accuracy_meters=None,
+                ))
+            return results[:10]
+        except Exception as exc:
+            logger.debug("Non-Google forward geocode fallback unavailable: %s", type(exc).__name__)
+            return []
 
     def autocomplete_search(
         self,
@@ -273,6 +364,10 @@ class GeocodingService:
         clean_q = query.strip()
         if len(clean_q) < 2:
             return []
+        if (lat is None) != (lon is None):
+            return []
+        if lat is not None and not _valid_coordinates(lat, lon):
+            return []
 
         cache_key = f"{clean_q.lower()}_{country}_{round(lat or 0, 2)}_{round(lon or 0, 2)}"
         if cache_key in _AUTOCOMPLETE_CACHE:
@@ -280,6 +375,49 @@ class GeocodingService:
 
         results: List[StandardizedLocation] = []
         seen_coords = set()
+
+        # Ola Maps is primary when configured. Details are requested only for
+        # suggestions that lack usable coordinates and provide a place ID.
+        if ola_maps_adapter.is_configured:
+            try:
+                location = f"{lat},{lon}" if lat is not None and lon is not None else None
+                payload = ola_maps_adapter.autocomplete(clean_q, location=location)
+                provider_results: List[StandardizedLocation] = []
+                for raw_record in _provider_records(payload, ("predictions", "suggestions", "results")):
+                    record = raw_record
+                    if isinstance(record.get("placePrediction"), dict):
+                        record = record["placePrediction"]
+                    coords = _coordinate_pair(record)
+                    place_id = record.get("place_id") or record.get("placeId") or record.get("place")
+                    if coords is None and isinstance(place_id, str) and place_id:
+                        detail_payload = ola_maps_adapter.place_details(place_id)
+                        detail_records = _provider_records(detail_payload, ("result", "results", "data"))
+                        if detail_records:
+                            detail = detail_records[0]
+                            coords = _coordinate_pair(detail)
+                            record = {**record, **detail}
+                    text = _provider_text(record)
+                    if coords is None or not text:
+                        continue
+                    f_lat, f_lon = coords
+                    coord_key = (round(f_lat, 6), round(f_lon, 6))
+                    if coord_key in seen_coords:
+                        continue
+                    seen_coords.add(coord_key)
+                    provider_results.append(StandardizedLocation(
+                        place_id=str(place_id) if place_id else None,
+                        name=text.split(",")[0].strip() or text,
+                        formatted_address=text,
+                        latitude=f_lat,
+                        longitude=f_lon,
+                        source=LocationSource.PLACES_AUTOCOMPLETE,
+                        accuracy_meters=None,
+                    ))
+                if provider_results:
+                    _AUTOCOMPLETE_CACHE[cache_key] = [item.model_dump() for item in provider_results[:10]]
+                    return provider_results[:10]
+            except OlaMapsError as exc:
+                logger.debug("Ola Maps autocomplete unavailable: %s", type(exc).__name__)
 
         # 0. Check verified local hubs for keyword match (instant, exact street address)
         q_lower = clean_q.lower()
@@ -295,7 +433,7 @@ class GeocodingService:
                         latitude=round(hub["latitude"], 6),
                         longitude=round(hub["longitude"], 6),
                         source=LocationSource.PLACES_AUTOCOMPLETE,
-                        accuracy_meters=5
+                        accuracy_meters=None
                     ))
 
         # 1. Local Metro & Transit station match (instant, highly accurate)
@@ -317,7 +455,7 @@ class GeocodingService:
                             latitude=round(s.latitude, 6),
                             longitude=round(s.longitude, 6),
                             source=LocationSource.PLACES_AUTOCOMPLETE,
-                            accuracy_meters=5
+                            accuracy_meters=None
                         ))
 
                 bus_stops = db.query(BusStop).filter(
@@ -335,45 +473,10 @@ class GeocodingService:
                             latitude=round(b.latitude, 6),
                             longitude=round(b.longitude, 6),
                             source=LocationSource.PLACES_AUTOCOMPLETE,
-                            accuracy_meters=10
+                            accuracy_meters=None
                         ))
             except Exception as e:
                 logger.debug(f"DB search error: {e}")
-
-        # 1.8 Query Ola Maps Places Autocomplete (native Indian places & landmarks)
-        if OLA_MAPS_KEY:
-            try:
-                encoded_q = urllib.parse.quote(clean_q)
-                ola_url = f"https://api.olamaps.io/places/v1/autocomplete?input={encoded_q}&api_key={OLA_MAPS_KEY}"
-                req = urllib.request.Request(ola_url, headers={"User-Agent": self.user_agent})
-                with urllib.request.urlopen(req, timeout=2.5) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    predictions = data.get("predictions", [])
-                    for p in predictions:
-                        geom = p.get("geometry", {}).get("location", {})
-                        p_lat = geom.get("lat")
-                        p_lon = geom.get("lng")
-                        if p_lat is None or p_lon is None:
-                            continue
-                        coord_key = (round(float(p_lat), 4), round(float(p_lon), 4))
-                        if coord_key in seen_coords:
-                            continue
-                        seen_coords.add(coord_key)
-
-                        desc = p.get("description", "")
-                        struct = p.get("structured_formatting", {})
-                        main_t = struct.get("main_text") or desc.split(",")[0]
-                        results.append(StandardizedLocation(
-                            place_id=p.get("place_id") or f"ola_{round(float(p_lat), 5)}",
-                            name=main_t,
-                            formatted_address=desc,
-                            latitude=round(float(p_lat), 6),
-                            longitude=round(float(p_lon), 6),
-                            source=LocationSource.PLACES_AUTOCOMPLETE,
-                            accuracy_meters=10
-                        ))
-            except Exception as e:
-                logger.debug(f"Ola autocomplete error: {e}")
 
         # 2. Query Photon Geocoding Engine (Supports English + Hindi + Landmarks + Viewport Bias)
         try:
@@ -412,7 +515,7 @@ class GeocodingService:
                         latitude=round(f_lat, 6),
                         longitude=round(f_lon, 6),
                         source=LocationSource.PLACES_AUTOCOMPLETE,
-                        accuracy_meters=props.get("extent", 15)
+                        accuracy_meters=None
                     ))
         except Exception as e:
             logger.debug(f"Photon geocoding search error: {e}")
@@ -455,7 +558,7 @@ class GeocodingService:
                             latitude=round(f_lat, 6),
                             longitude=round(f_lon, 6),
                             source=LocationSource.PLACES_AUTOCOMPLETE,
-                            accuracy_meters=15
+                            accuracy_meters=None
                         ))
             except Exception as e:
                 logger.debug(f"Nominatim search augment error: {e}")

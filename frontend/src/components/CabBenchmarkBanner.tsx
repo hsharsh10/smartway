@@ -33,7 +33,7 @@ export const CabBenchmarkBanner: React.FC<Props> = ({ benchmark, bestOption }) =
               <span>Smart Multimodal alternative:</span>
               <span className="text-emerald-400 font-bold">₹{Math.round(optFare)}</span>
               <span className="text-slate-500">•</span>
-              <span className="text-amber-400 font-semibold">Save ₹{Math.round(savings)} ({( (savings/cabFare)*100 ).toFixed(0)}% Off)</span>
+              <span className="text-amber-400 font-semibold">Estimated savings ₹{Math.round(savings)} · Based on indicative fares</span>
             </p>
           </div>
         </div>

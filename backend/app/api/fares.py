@@ -1,12 +1,14 @@
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, FiniteFloat
 from sqlalchemy.orm import Session
 from datetime import datetime
 from backend.app.db.database import get_db
+from backend.app.models.models import FareObservation, ProviderVehicleCategory
+from backend.app.provenance import FareClassification, VerificationStatus
 from backend.app.schemas.schemas import FareEstimate
-from backend.app.services.pricing_service import pricing_service
+from backend.app.services.pricing_service import pricing_service, normalize_observation_timestamp
 from backend.app.services.ml_service import ml_service
-from backend.app.models.models import FareObservation
+from backend.app.temporal import delhi_temporal_features
 
 router = APIRouter(prefix="/fares", tags=["Fares"])
 
@@ -23,14 +25,15 @@ class FareEstimateRequest(BaseModel):
 class FareObservationSubmit(BaseModel):
     provider_code: str
     category_code: str
-    pickup_lat: float
-    pickup_lon: float
-    drop_lat: float
-    drop_lon: float
-    distance_km: float
-    duration_min: float
-    quoted_fare: float
-    surge_multiplier: float = 1.0
+    pickup_lat: FiniteFloat = Field(..., ge=-90.0, le=90.0)
+    pickup_lon: FiniteFloat = Field(..., ge=-180.0, le=180.0)
+    drop_lat: FiniteFloat = Field(..., ge=-90.0, le=90.0)
+    drop_lon: FiniteFloat = Field(..., ge=-180.0, le=180.0)
+    distance_km: FiniteFloat = Field(..., ge=0.0)
+    duration_min: FiniteFloat = Field(..., ge=0.0)
+    quoted_fare: FiniteFloat = Field(..., gt=0.0)
+    surge_multiplier: FiniteFloat = Field(1.0, gt=0.0)
+    quote_captured_at: datetime | None = None
 
 @router.post("/estimate", response_model=FareEstimate)
 def estimate_fare(req: FareEstimateRequest, db: Session = Depends(get_db)):
@@ -49,10 +52,17 @@ def estimate_fare(req: FareEstimateRequest, db: Session = Depends(get_db)):
 
 @router.post("/observe")
 def record_fare_observation(obs: FareObservationSubmit, db: Session = Depends(get_db)):
-    """Saves user or authorized partner quoted fare observation into the calibration database."""
+    """Saves an unreviewed user-reported fare observation."""
+    category = db.query(ProviderVehicleCategory).filter(
+        ProviderVehicleCategory.provider_code == obs.provider_code,
+        ProviderVehicleCategory.category_code == obs.category_code,
+    ).first()
+    if category is None:
+        raise HTTPException(status_code=400, detail="Unknown provider/category combination")
+
     now = datetime.utcnow()
-    hour = now.hour
-    day = now.weekday()
+    capture_time = normalize_observation_timestamp(obs.quote_captured_at) or now
+    temporal = delhi_temporal_features(capture_time)
     record = FareObservation(
         provider_code=obs.provider_code,
         category_code=obs.category_code,
@@ -64,12 +74,16 @@ def record_fare_observation(obs: FareObservationSubmit, db: Session = Depends(ge
         duration_min=obs.duration_min,
         quoted_fare=obs.quoted_fare,
         surge_multiplier=obs.surge_multiplier,
-        hour_of_day=hour,
-        day_of_week=day,
-        is_weekend=(day >= 5),
-        is_peak_hour=(8 <= hour <= 11) or (17 <= hour <= 21),
+        hour_of_day=temporal["hour_of_day"],
+        day_of_week=temporal["day_of_week"],
+        is_weekend=bool(temporal["is_weekend"]),
+        is_peak_hour=bool(temporal["is_peak_hour"]),
         source="OBSERVED",
-        recorded_at=now
+        recorded_at=normalize_observation_timestamp(now)
+        ,classification=FareClassification.USER_REPORTED_QUOTE.value
+        ,verification_status=VerificationStatus.UNREVIEWED.value
+        ,quote_captured_at=capture_time
+        ,ingested_at=normalize_observation_timestamp(now)
     )
     db.add(record)
     db.commit()

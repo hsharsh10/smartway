@@ -9,8 +9,8 @@ const api = axios.create({
   },
 });
 
-export const searchRoutes = async (req: SearchRequest): Promise<SearchResponse> => {
-  const response = await api.post<SearchResponse>("/routes/search", req);
+export const searchRoutes = async (req: SearchRequest, signal?: AbortSignal): Promise<SearchResponse> => {
+  const response = await api.post<SearchResponse>("/routes/search", req, { signal });
   return response.data;
 };
 

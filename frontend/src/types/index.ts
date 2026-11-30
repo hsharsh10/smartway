@@ -15,12 +15,18 @@ export type TravelModeFilter = "all" | "public_only" | "cab_auto_only" | "mixed"
 
 export interface FareEstimate {
   fare_inr: number;
-  range_min: number;
-  range_max: number;
-  confidence: "High" | "Medium" | "Low";
+  range_min?: number;
+  range_max?: number;
+  confidence?: "High" | "Medium" | "Low";
   source: FareSource;
-  data_freshness_desc: string;
-  details: Record<string, any>;
+  data_freshness_desc?: string;
+  details?: Record<string, any>;
+  is_official_tariff?: boolean;
+  classification?: string;
+  verification_status?: string;
+  verification_method?: string;
+  quote_captured_at?: string;
+  quote_expires_at?: string;
 }
 
 export type LocationSource = "GPS" | "PLACES_AUTOCOMPLETE" | "MAP_PIN" | "MANUAL_ADDRESS";
@@ -70,6 +76,7 @@ export interface RouteLeg {
   line_color?: string;
   path_coords?: [number, number][];
   is_accessible?: boolean;
+  geometry_source?: "OLA_MAPS" | "GOOGLE_ROUTES" | "OSRM" | "SYNTHETIC_CORRIDOR" | "TRANSIT_STATION_COORDINATES" | "UNKNOWN";
 }
 
 export type RouteSegment = RouteLeg;

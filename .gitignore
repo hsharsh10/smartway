@@ -26,13 +26,24 @@ wheels/
 node_modules/
 frontend/dist/
 frontend/dist-ssr/
+.vite/
 *.local
 
 # Logs and databases
 *.log
+*.bak
+*.pre-stage3a1.bak
+*.pre-provenance.bak
 .coverage
 htmlcov/
 .env
-.env.*.local
+.env.*
+!.env.example
 .DS_Store
 Thumbs.db
+
+# Private quote & GTFS data directories
+backend/private_evidence/
+backend/private_imports/
+backend/data/raw/
+backend/data/processed/

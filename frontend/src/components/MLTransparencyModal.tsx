@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { X, BarChart2, CheckCircle2, Info } from "lucide-react";
+import { X, BarChart2, Info } from "lucide-react";
 import { useMobilityStore } from "../store/mobilityStore";
 import { getMLMetrics } from "../api/client";
 import { MLModelMetrics } from "../types";
@@ -18,12 +18,7 @@ export const MLTransparencyModal: React.FC = () => {
           setLoading(false);
         })
         .catch(() => {
-          setMetrics({
-            uber_go: { mae: 6.4, mdae: 5.1, e90: 12.3, samples: 450 },
-            ola_mini: { mae: 6.8, mdae: 5.4, e90: 13.1, samples: 410 },
-            rapido_auto: { mae: 4.2, mdae: 3.2, e90: 8.5, samples: 520 },
-            dmrc_metro: { mae: 0.0, mdae: 0.0, e90: 0.0, samples: 800 },
-          });
+          setMetrics({});
           setLoading(false);
         });
     }
@@ -61,7 +56,7 @@ export const MLTransparencyModal: React.FC = () => {
               Transparent Pricing Logic
             </div>
             <p className="text-teal-800 text-[11px] leading-relaxed m-0">
-              GatiMarg never presents baseline estimates as live provider quotes. Fares are computed directly from official DMRC distance slabs, GNCTD metered auto gazettes, and calibrated regressions.
+              Metrics are shown only when supplied by the backend for trusted models. Provider fares may otherwise be indicative estimates.
             </p>
           </div>
 
@@ -71,6 +66,8 @@ export const MLTransparencyModal: React.FC = () => {
 
           {loading ? (
             <div className="text-center py-6 text-slate-400">Loading model telemetry...</div>
+          ) : Object.keys(metrics).length === 0 ? (
+            <div className="text-center py-6 text-slate-500">Model accuracy metrics are currently unavailable.</div>
           ) : (
             <div className="border border-slate-200 rounded-2xl overflow-hidden">
               <table className="w-full text-left border-collapse text-xs">
@@ -94,7 +91,7 @@ export const MLTransparencyModal: React.FC = () => {
                       <td className="p-3 font-mono text-slate-500">₹{val.e90.toFixed(1)}</td>
                       <td className="p-3">
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-semibold border border-emerald-200">
-                          <CheckCircle2 className="w-3 h-3" /> Ground-Truth
+                          Trusted validation metrics
                         </span>
                       </td>
                     </tr>

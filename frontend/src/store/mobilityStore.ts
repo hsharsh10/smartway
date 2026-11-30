@@ -11,6 +11,11 @@ import { searchRoutes } from "../api/client";
 import { generateSampleRoutes } from "../services/sampleRoutes";
 import { fetchOlaLiveDirections } from "../services/olaMaps";
 
+const routeSearchCache = new Map<string, { expiresAt: number; result: SearchResponse }>();
+let routeSearchInFlight: { key: string; promise: Promise<SearchResponse> } | null = null;
+let routeSearchAbortController: AbortController | null = null;
+let routeSearchRequestId = 0;
+
 interface LiveDataStatus {
   backendOnline: boolean;
   googleMapsReady: boolean;
@@ -364,6 +369,7 @@ export const useMobilityStore = create<MobilityState>((set, get) => ({
 
   // ── Main Route Search ────────────────────────────────────────────────────
   executeSearch: async () => {
+    const requestId = ++routeSearchRequestId;
     const query = get().searchQuery;
     const pLoc = get().pickupLocation;
     const dLoc = get().destLocation;
@@ -411,8 +417,39 @@ export const useMobilityStore = create<MobilityState>((set, get) => ({
     get().fetchLiveGoogleData();
 
     try {
-      // 1️⃣  Try live FastAPI backend with exact coordinates & formatted addresses
-      const result = await searchRoutes(fullPayload);
+      const cacheKey = [
+        oLat.toFixed(5), oLon.toFixed(5), dLat.toFixed(5), dLon.toFixed(5),
+        fullPayload.mode_preference, fullPayload.priority,
+        fullPayload.max_walking_meters, fullPayload.max_budget_inr,
+        fullPayload.has_smart_card, fullPayload.pink_pass,
+        fullPayload.wheelchair_accessible, fullPayload.passenger_count,
+      ].join("|");
+      const cached = routeSearchCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        if (requestId !== routeSearchRequestId) return;
+        set({
+          searchResult: cached.result,
+          isLoading: false,
+          selectedRoute: cached.result.routes.length > 0 ? cached.result.routes[0] : null,
+          liveData: { ...get().liveData, backendOnline: true },
+          error: null,
+        });
+        return;
+      }
+      routeSearchAbortController?.abort();
+      routeSearchAbortController = new AbortController();
+      const resultPromise =
+        routeSearchInFlight?.key === cacheKey
+          ? routeSearchInFlight.promise
+          : searchRoutes(fullPayload, routeSearchAbortController.signal);
+      routeSearchInFlight = { key: cacheKey, promise: resultPromise };
+      const result = await resultPromise;
+      routeSearchCache.set(cacheKey, { expiresAt: Date.now() + 30_000, result });
+      while (routeSearchCache.size > 64) {
+        routeSearchCache.delete(routeSearchCache.keys().next().value as string);
+      }
+      if (routeSearchInFlight?.key === cacheKey) routeSearchInFlight = null;
+      if (requestId !== routeSearchRequestId) return;
       set({
         searchResult: result,
         isLoading: false,
@@ -421,6 +458,7 @@ export const useMobilityStore = create<MobilityState>((set, get) => ({
         error: null,
       });
     } catch {
+      if (requestId !== routeSearchRequestId) return;
       // 2️⃣  Graceful fallback to sample transit network
       const fallbackResult = generateSampleRoutes(fullPayload);
       set({
@@ -429,7 +467,7 @@ export const useMobilityStore = create<MobilityState>((set, get) => ({
         selectedRoute:
           fallbackResult.routes.length > 0 ? fallbackResult.routes[0] : null,
         liveData: { ...get().liveData, backendOnline: false },
-        error: "Backend offline — showing calibrated ML estimates. Live API prices connect when server is running.",
+        error: "Offline demo — illustrative estimates. Demo fares are not live provider quotes.",
       });
     }
   },

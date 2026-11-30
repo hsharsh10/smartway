@@ -55,10 +55,10 @@ export const Header: React.FC = () => {
                 ? "bg-emerald-50 text-emerald-700 border-emerald-200"
                 : "bg-slate-50 text-slate-500 border-slate-200"
             }`}
-            title={backendOnline ? "FastAPI backend is live" : "Backend offline — using ML fallback"}
+            title={backendOnline ? "FastAPI backend is live" : "Backend offline — showing illustrative estimates"}
           >
             {backendOnline ? <Wifi className="w-3 h-3" /> : <WifiOff className="w-3 h-3" />}
-            {backendOnline ? "Backend Live" : "Offline (ML)"}
+            {backendOnline ? "Backend Live" : "Offline demo"}
           </div>
 
           {/* Ola Maps status */}

@@ -1,7 +1,6 @@
 import uuid
-import re
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Any, Optional, Tuple
 from sqlalchemy.orm import Session
 
@@ -11,17 +10,147 @@ from backend.app.schemas.schemas import (
 )
 from backend.app.services.transit_service import transit_service, haversine_distance_km
 from backend.app.services.pricing_service import pricing_service
-from backend.app.services.geometry_service import (
-    get_leg_route_geometry, encode_polyline, haversine_distance_m, prefetch_ola_distance_matrix
-)
 from backend.app.services.otd_bus_service import otd_bus_service
+from backend.app.services.geometry_service import (
+    get_leg_route_geometry, get_geometry_source, encode_polyline, haversine_distance_m,
+    validate_geometry,
+)
+from backend.app.temporal import as_utc_aware
 
 logger = logging.getLogger("gatimarg.routing")
 logging.basicConfig(level=logging.INFO)
 
 class RoutingService:
+    # Small tolerance for independent geometry providers rounding/snap differences.
+    ROUTE_COORDINATE_TOLERANCE_M = 50.0
+    ACCESS_GEOMETRY_SOURCES = {"OLA_MAPS", "GOOGLE_ROUTES", "OSRM"}
+    WALK_STATION_ACCESS_MAX_M = 2200.0
+    WALK_STATION_EGRESS_MAX_M = 1500.0
+    AUTO_STATION_ACCESS_MAX_M = 2000.0
+    AUTO_STATION_EGRESS_MAX_M = 2000.0
+
     def __init__(self):
-        pass
+        self._route_result_cache: Dict[str, Tuple[datetime, SearchResponse]] = {}
+        self._route_cache_ttl_seconds = 30.0
+
+    @classmethod
+    def _get_valid_access_geometry(
+        cls,
+        cache: Dict[Tuple[str, float, float, float, float], Optional[Tuple[float, float, str, List[List[float]]]]],
+        origin_lat: float,
+        origin_lon: float,
+        dest_lat: float,
+        dest_lon: float,
+        mode: str,
+    ) -> Optional[Tuple[float, float, str, List[List[float]]]]:
+        """Get one validated, mode-appropriate access route per request key."""
+        key = (mode, round(origin_lat, 5), round(origin_lon, 5), round(dest_lat, 5), round(dest_lon, 5))
+        if key in cache:
+            return cache[key]
+
+        geometry = get_leg_route_geometry(origin_lat, origin_lon, dest_lat, dest_lon, mode)
+        source = get_geometry_source(
+            origin_lat, origin_lon, dest_lat, dest_lon, mode, resolve_if_missing=False
+        )
+        is_concourse_walk = (
+            mode == "WALK" and haversine_distance_m(origin_lat, origin_lon, dest_lat, dest_lon) < 25.0
+        )
+        if (source not in cls.ACCESS_GEOMETRY_SOURCES and not is_concourse_walk) or not validate_geometry(
+            geometry, origin_lat, origin_lon, dest_lat, dest_lon
+        ):
+            cache[key] = None
+        else:
+            cache[key] = geometry
+        return cache[key]
+
+    @classmethod
+    def _get_access_geometry_within_limit(
+        cls,
+        cache: Dict[Tuple[str, float, float, float, float], Optional[Tuple[float, float, str, List[List[float]]]]],
+        origin_lat: float,
+        origin_lon: float,
+        dest_lat: float,
+        dest_lon: float,
+        mode: str,
+        max_distance_m: float,
+    ) -> Optional[Tuple[float, float, str, List[List[float]]]]:
+        geometry = cls._get_valid_access_geometry(
+            cache, origin_lat, origin_lon, dest_lat, dest_lon, mode
+        )
+        if geometry is None or geometry[0] > max_distance_m:
+            return None
+        return geometry
+
+    @staticmethod
+    def _parse_departure_datetime(value: Optional[str]) -> datetime:
+        if not value:
+            return datetime.now(timezone.utc)
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return as_utc_aware(parsed)
+        except (TypeError, ValueError):
+            logger.warning("Invalid travel_datetime %r; using current UTC time", value)
+            return datetime.now(timezone.utc)
+
+    @classmethod
+    def _route_is_connected(
+        cls,
+        route: RouteOption,
+        origin_lat: float,
+        origin_lon: float,
+        dest_lat: float,
+        dest_lon: float,
+    ) -> bool:
+        if not route.legs:
+            return False
+        first = route.legs[0].start_location
+        last = route.legs[-1].end_location
+        if haversine_distance_m(origin_lat, origin_lon, first.latitude, first.longitude) > cls.ROUTE_COORDINATE_TOLERANCE_M:
+            return False
+        if haversine_distance_m(dest_lat, dest_lon, last.latitude, last.longitude) > cls.ROUTE_COORDINATE_TOLERANCE_M:
+            return False
+        declared_connected = all(
+            haversine_distance_m(
+                previous.end_location.latitude,
+                previous.end_location.longitude,
+                current.start_location.latitude,
+                current.start_location.longitude,
+            ) <= cls.ROUTE_COORDINATE_TOLERANCE_M
+            for previous, current in zip(route.legs, route.legs[1:])
+        )
+        if not declared_connected:
+            return False
+        # Declared station coordinates can agree while independently snapped
+        # polylines leave a physical gap. Do not manufacture a connection.
+        for previous, current in zip(route.legs, route.legs[1:]):
+            if not previous.decoded_coordinates or not current.decoded_coordinates:
+                return False
+            try:
+                if haversine_distance_m(
+                    *previous.decoded_coordinates[-1], *current.decoded_coordinates[0]
+                ) > cls.ROUTE_COORDINATE_TOLERANCE_M:
+                    return False
+            except (TypeError, ValueError, IndexError):
+                return False
+        return True
+
+    @staticmethod
+    def _route_geometry_is_valid(route: RouteOption) -> bool:
+        return all(
+            validate_geometry(
+                (
+                    leg.distance_meters,
+                    leg.duration_seconds,
+                    leg.encoded_polyline,
+                    leg.decoded_coordinates,
+                ),
+                leg.start_location.latitude,
+                leg.start_location.longitude,
+                leg.end_location.latitude,
+                leg.end_location.longitude,
+            )
+            for leg in route.legs
+        )
 
     def _build_leg(
         self,
@@ -40,7 +169,8 @@ class RoutingService:
         line_color: str,
         start_dt: datetime,
         vehicle_details: Optional[Dict[str, Any]] = None,
-        custom_geom: Optional[Tuple[float, float, str, List[List[float]]]] = None
+        custom_geom: Optional[Tuple[float, float, str, List[List[float]]]] = None,
+        fare_estimate: Optional[FareEstimate] = None
     ) -> RouteLeg:
         """
         Constructs a standardized RouteLeg with verified geometry and timing.
@@ -55,25 +185,52 @@ class RoutingService:
                 start_lat, start_lon, end_lat, end_lon, geom_mode
             )
 
-        # Ensure start and end coordinates snap cleanly
-        if decoded_coords:
-            decoded_coords[0] = [round(start_lat, 6), round(start_lon, 6)]
-            decoded_coords[-1] = [round(end_lat, 6), round(end_lon, 6)]
-            encoded_poly = encode_polyline(decoded_coords)
-        else:
-            decoded_coords = [[round(start_lat, 6), round(start_lon, 6)], [round(end_lat, 6), round(end_lon, 6)]]
-            encoded_poly = encode_polyline(decoded_coords)
+        geometry_source = get_geometry_source(
+            start_lat, start_lon, end_lat, end_lon, mode.value,
+            resolve_if_missing=not bool(custom_geom))
+
+        if mode == ModeType.METRO and custom_geom:
+            geometry_source = "TRANSIT_STATION_COORDINATES"
+            vehicle_details.setdefault(
+                "geometry_status",
+                "station-center coordinate path; rail-track geometry and station entrances unverified"
+            )
+
+        # Preserve provider geometry exactly; validation happens before a route
+        # candidate is accepted and never rewrites provider endpoints.
+        if mode == ModeType.AUTO:
+            vehicle_details.setdefault("geometry_status", "shared-road approximation; mode-specific access unverified")
+            vehicle_details.setdefault("geometry_profile", "driving/shared-road")
+        elif mode == ModeType.BIKE:
+            vehicle_details.setdefault("geometry_status", "bicycle profile when available; driving fallback may be shared-road approximation")
+        elif mode == ModeType.WALK:
+            vehicle_details.setdefault("geometry_profile", "pedestrian")
+            vehicle_details.setdefault("access_status", "station-center or address access; entrance-level navigation unverified")
 
         end_dt = start_dt + timedelta(seconds=dur_s)
 
-        leg_fare_est = FareEstimate(
-            fare_inr=round(fare, 1),
-            range_min=round(fare * 0.95, 1),
-            range_max=round(fare * 1.05, 1),
-            confidence="High",
-            source=FareSource.ESTIMATED_FALLBACK if mode in [ModeType.METRO, ModeType.BUS, ModeType.WALK] else FareSource.ML_PREDICTED,
-            data_freshness_desc=f"{provider} Tariff / Model"
-        )
+        if fare_estimate is not None:
+            # Keep the pricing service's provenance, confidence and price band intact.
+            leg_fare_est = fare_estimate.model_copy(deep=True)
+        elif mode == ModeType.WALK:
+            leg_fare_est = FareEstimate(
+                fare_inr=0.0, range_min=0.0, range_max=0.0, confidence="High",
+                source=FareSource.ESTIMATED_FALLBACK,
+                data_freshness_desc="Zero-cost walking leg; geometry or duration may be estimated",
+                details={"fare_provenance": "ZERO_COST_WALK"})
+        elif mode in [ModeType.METRO, ModeType.BUS]:
+            leg_fare_est = FareEstimate(
+                fare_inr=round(fare, 1), range_min=round(fare, 1), range_max=round(fare, 1),
+                confidence="High", source=FareSource.ESTIMATED_FALLBACK,
+                data_freshness_desc=f"{provider} published tariff",
+                details={"fare_provenance": "OFFICIAL_TARIFF"}, is_official_tariff=True)
+        else:
+            leg_fare_est = FareEstimate(
+                fare_inr=round(fare, 1), range_min=round(fare * 0.88, 1),
+                range_max=round(fare * 1.15, 1), confidence="Medium",
+                source=FareSource.ESTIMATED_FALLBACK,
+                data_freshness_desc=f"{provider} estimated fallback",
+                details={"fare_provenance": "ESTIMATED_FALLBACK"})
 
         return RouteLeg(
             leg_id=f"{route_id}_leg_{seq}",
@@ -93,6 +250,28 @@ class RoutingService:
             instructions=instructions,
             line_color=line_color,
             fare_estimate=leg_fare_est
+            ,geometry_source=geometry_source
+        )
+
+    @staticmethod
+    def _build_metro_fare_estimate(metro_journey: Dict[str, Any]) -> FareEstimate:
+        provenance = metro_journey.get("fare_provenance", "DATABASE_CONFIGURED_ESTIMATE")
+        data_status = metro_journey.get(
+            "fare_data_status",
+            "Metro fare estimate; tariff source and effective date unavailable",
+        )
+        return FareEstimate(
+            fare_inr=metro_journey["fare_inr"],
+            range_min=metro_journey["fare_inr"],
+            range_max=metro_journey["fare_inr"],
+            confidence="Low",
+            source=FareSource.ESTIMATED_FALLBACK,
+            data_freshness_desc=data_status,
+            details={
+                "fare_provenance": provenance,
+                "fare_data_status": data_status,
+            },
+            is_official_tariff=False,
         )
 
     def _assemble_route(
@@ -103,7 +282,7 @@ class RoutingService:
         category_tag: str,
         summary_badges: List[str],
         legs: List[RouteLeg],
-        fare_estimate: FareEstimate,
+        fare_estimate: Optional[FareEstimate],
         direct_cab_fare: float,
         co2_saved_kg: float = 0.0,
         score: float = 0.0,
@@ -121,15 +300,6 @@ class RoutingService:
           transfers = actual changes between motorized vehicle services
           motorized_legs_count = number of motorized legs
         """
-        # Connect sequential leg coordinates so there are no disjoint gaps
-        for i in range(1, len(legs)):
-            prev_end = legs[i - 1].end_location
-            legs[i].start_location.latitude = prev_end.latitude
-            legs[i].start_location.longitude = prev_end.longitude
-            if legs[i].decoded_coordinates and legs[i - 1].decoded_coordinates:
-                legs[i].decoded_coordinates[0] = legs[i - 1].decoded_coordinates[-1]
-                legs[i].encoded_polyline = encode_polyline(legs[i].decoded_coordinates)
-
         walking_m = sum(l.distance_meters for l in legs if l.mode == ModeType.WALK)
         driving_m = sum(l.distance_meters for l in legs if l.mode in [ModeType.CAB, ModeType.AUTO, ModeType.BIKE])
         metro_m = sum(l.distance_meters for l in legs if l.mode == ModeType.METRO)
@@ -144,35 +314,85 @@ class RoutingService:
         motorized = [l for l in legs if l.mode in [ModeType.CAB, ModeType.AUTO, ModeType.BIKE, ModeType.METRO, ModeType.BUS]]
         motorized_count = len(motorized)
 
-        # Transfers count: changes between distinct motorized services
-        transfers = max(0, motorized_count - 1)
-        # Add any intra-metro line interchanges
-        for l in legs:
-            if l.mode == ModeType.METRO:
-                transfers += l.vehicle_or_transit_details.get("interchanges", 0)
-
-        # Additional transfer waiting time
-        transfer_wait_sec = transfers * 180.0  # 3 mins per transfer
-        final_dur_sec = tot_dur_sec + transfer_wait_sec
-        final_dur_min = round(final_dur_sec / 60.0, 1)
-
-        departure_time = legs[0].start_time if legs else datetime.now().strftime("%H:%M")
-        # Recompute arrival time based on final duration
-        dep_dt = datetime.strptime(departure_time, "%H:%M")
-        arrival_dt = dep_dt + timedelta(seconds=final_dur_sec)
-        arrival_time = arrival_dt.strftime("%H:%M")
-
-        # Re-calibrate overall fare estimate bounds
-        fare_est = FareEstimate(
-            fare_inr=total_fare,
-            range_min=round(total_fare * 0.94, 1),
-            range_max=round(total_fare * 1.08, 1),
-            confidence=fare_estimate.confidence if fare_estimate else "High",
-            source=fare_estimate.source if fare_estimate else FareSource.ML_PREDICTED,
-            data_freshness_desc=fare_estimate.data_freshness_desc if fare_estimate else "Standardized Multimodal Pipeline"
+        # Routing owns transfers between separate motorized journey legs.
+        # TransitService owns internal metro interchange duration and cost.
+        external_transfer_count = max(0, motorized_count - 1)
+        internal_interchange_count = sum(
+            l.vehicle_or_transit_details.get("interchanges", 0)
+            for l in legs if l.mode == ModeType.METRO
         )
+        transfers = external_transfer_count + internal_interchange_count
+
+        # Fixed allowance remains an estimate, not actual transit waiting.
+        estimated_external_transfer_sec = external_transfer_count * 180.0
+        estimated_internal_interchange_sec = internal_interchange_count * 180.0
+        transfer_wait_sec = estimated_external_transfer_sec + estimated_internal_interchange_sec
+        departure_time = legs[0].start_time if legs else datetime.now(timezone.utc).strftime("%H:%M")
+        timeline_dt = datetime.strptime(departure_time, "%H:%M")
+        motorized_seen = 0
+        for index, leg in enumerate(legs):
+            leg.start_time = timeline_dt.strftime("%H:%M")
+            leg_end = timeline_dt + timedelta(seconds=leg.duration_seconds)
+            leg.end_time = leg_end.strftime("%H:%M")
+            timeline_dt = leg_end
+            if leg.mode in [ModeType.CAB, ModeType.AUTO, ModeType.BIKE, ModeType.METRO, ModeType.BUS]:
+                motorized_seen += 1
+                if motorized_seen < motorized_count:
+                    timeline_dt += timedelta(seconds=180.0)
+
+        final_dur_sec = (timeline_dt - datetime.strptime(departure_time, "%H:%M")).total_seconds()
+        final_dur_min = round(final_dur_sec / 60.0, 1)
+        arrival_time = timeline_dt.strftime("%H:%M")
+
+        paid_estimates = [l.fare_estimate for l in legs if l.fare > 0 and l.fare_estimate is not None]
+        if paid_estimates:
+            range_min = round(sum(max(0.0, e.range_min) for e in paid_estimates), 1)
+            range_max = round(sum(max(0.0, e.range_max) for e in paid_estimates), 1)
+            range_min = min(range_min, total_fare)
+            range_max = max(range_max, total_fare)
+            confidence_rank = {"Low": 0, "Medium": 1, "High": 2}
+            least = min(paid_estimates, key=lambda e: confidence_rank.get(e.confidence, 0))
+            route_confidence = least.confidence
+            route_source = least.source
+            route_details = {
+                "range_policy": "sum_of_component_price_bands",
+                "component_sources": [e.source.value for e in paid_estimates],
+            }
+            if len({e.source for e in paid_estimates}) == 1 and fare_estimate is not None:
+                route_details.update(fare_estimate.details)
+            freshness = least.data_freshness_desc
+            official = all(e.is_official_tariff is True for e in paid_estimates)
+        else:
+            range_min = range_max = total_fare
+            route_confidence = "High"
+            route_source = FareSource.ESTIMATED_FALLBACK
+            freshness = "Zero-cost route; travel time or geometry may be estimated"
+            route_details = {"fare_provenance": "ZERO_COST_ROUTE"}
+            official = False
+        fare_est = FareEstimate(
+            fare_inr=total_fare, range_min=range_min, range_max=range_max,
+            confidence=route_confidence, source=route_source,
+            data_freshness_desc=freshness, details=route_details,
+            is_official_tariff=official)
+        # Route-level provenance is exposed only when every paid component
+        # agrees. Mixed-source routes retain provenance on their individual legs.
+        if paid_estimates and len({
+            (e.classification, e.verification_status, e.verification_method,
+             e.quote_captured_at, e.quote_expires_at) for e in paid_estimates
+        }) == 1:
+            source_estimate = paid_estimates[0]
+            fare_est.classification = source_estimate.classification
+            fare_est.verification_status = source_estimate.verification_status
+            fare_est.verification_method = source_estimate.verification_method
+            fare_est.quote_captured_at = source_estimate.quote_captured_at
+            fare_est.quote_expires_at = source_estimate.quote_expires_at
 
         savings = max(0.0, round(direct_cab_fare - total_fare, 1))
+        geometry_warning = (
+            "Contains synthetic, unverified, or station-coordinate component geometry"
+            if any(leg.geometry_source in {"SYNTHETIC_CORRIDOR", "UNKNOWN", "TRANSIT_STATION_COORDINATES"} for leg in legs)
+            else None
+        )
 
         # Log individual leg statistics for verification
         logger.info(
@@ -207,13 +427,17 @@ class RoutingService:
             co2_saved_kg=round(co2_saved_kg, 2),
             score=score,
             is_recommended=is_recommended,
+            warning=geometry_warning,
+            estimated_transfer_time_seconds=transfer_wait_sec,
+            estimated_external_transfer_time_seconds=estimated_external_transfer_sec,
+            estimated_internal_interchange_time_seconds=estimated_internal_interchange_sec,
             legs=legs,
             segments=legs
         )
 
     def search_multimodal_routes(self, db: Session, req: SearchRequest) -> SearchResponse:
-        start_time = datetime.now()
-        base_departure_dt = datetime.now()
+        start_time = datetime.now(timezone.utc)
+        base_departure_dt = self._parse_departure_datetime(req.travel_datetime)
 
         # Resolve arbitrary coordinates dynamically
         o_name, o_lat, o_lon = req.resolve_pickup()
@@ -224,6 +448,21 @@ class RoutingService:
         req.dest_name = d_name
         req.dest_lat = d_lat
         req.dest_lon = d_lon
+
+        cache_key = (
+            f"{round(req.origin_lat, 5)}|{round(req.origin_lon, 5)}|"
+            f"{round(req.dest_lat, 5)}|{round(req.dest_lon, 5)}|"
+            f"{req.mode_preference.value}|{req.priority.value}|"
+            f"{req.passenger_count}|{req.max_walking_meters}|"
+            f"{req.has_smart_card}|{req.pink_pass}|{req.wheelchair_accessible}|"
+            f"{req.max_budget_inr}|{req.travel_datetime or ''}"
+        )
+        cached = self._route_result_cache.get(cache_key)
+        if cached:
+            cached_at, cached_result = cached
+            if datetime.now(timezone.utc) - cached_at < timedelta(seconds=self._route_cache_ttl_seconds):
+                return cached_result
+            self._route_result_cache.pop(cache_key, None)
 
         # -------------------------------------------------------------
         # 1. Benchmark: Direct Cab (Uber Go)
@@ -243,7 +482,8 @@ class RoutingService:
             pickup_lat=req.origin_lat,
             pickup_lon=req.origin_lon,
             drop_lat=req.dest_lat,
-            drop_lon=req.dest_lon
+            drop_lon=req.dest_lon,
+            travel_dt=base_departure_dt
         )
         benchmark_fare = direct_cab_fare_est.fare_inr
 
@@ -263,7 +503,8 @@ class RoutingService:
             line_color="#0D9488",  # Teal solid for Cab/Auto
             start_dt=base_departure_dt,
             vehicle_details={"vehicle_type": "Cab", "category": "Uber Go"},
-            custom_geom=(cab_dist_m, cab_dur_s, cab_poly, cab_coords)
+            custom_geom=(cab_dist_m, cab_dur_s, cab_poly, cab_coords),
+            fare_estimate=direct_cab_fare_est
         )
 
         direct_cab_benchmark = self._assemble_route(
@@ -279,25 +520,41 @@ class RoutingService:
         )
 
         generated_routes: List[RouteOption] = []
+        metro_diagnostics = {
+            "origin_station_candidates": 0,
+            "destination_station_candidates": 0,
+            "station_pairs_considered": 0,
+            "same_station_rejected": 0,
+            "disconnected_transit_pairs": 0,
+            "walk_access_rejected": 0,
+            "auto_access_rejected": 0,
+            "metro_routes_generated": 0,
+        }
 
         # -------------------------------------------------------------
-        # 2. Direct On-Demand Options (Cab, Auto, Bike, Metered Auto)
+        # 2. Direct On-Demand Options (Cab, Auto, Bike)
         # -------------------------------------------------------------
         if req.mode_preference in [TravelModeFilter.ALL, TravelModeFilter.CAB_AUTO_ONLY]:
             # Always include direct cab
             generated_routes.append(direct_cab_benchmark)
 
-            # Direct Rapido Auto
+            # Direct Rapido Auto uses the provider's dedicated auto mode.
+            # Do not apply a second synthetic duration multiplier.
+            auto_dist_m, auto_duration_s, auto_poly, auto_coords = get_leg_route_geometry(
+                req.origin_lat, req.origin_lon, req.dest_lat, req.dest_lon, "AUTO"
+            )
+            auto_dist_km = round(auto_dist_m / 1000.0, 2)
             auto_fare_est = pricing_service.get_ride_fare_estimate(
                 db=db,
                 provider_code="rapido",
                 category_code="rapido_auto",
-                distance_km=cab_dist_km,
-                duration_min=cab_dur_min * 1.15,
+                distance_km=auto_dist_km,
+                duration_min=round(auto_duration_s / 60.0, 1),
                 pickup_lat=req.origin_lat,
                 pickup_lon=req.origin_lon,
                 drop_lat=req.dest_lat,
-                drop_lon=req.dest_lon
+                drop_lon=req.dest_lon,
+                travel_dt=base_departure_dt
             )
             auto_leg = self._build_leg(
                 route_id=str(uuid.uuid4())[:8],
@@ -315,14 +572,15 @@ class RoutingService:
                 line_color="#0D9488",  # Teal solid for Auto
                 start_dt=base_departure_dt,
                 vehicle_details={"vehicle_type": "Auto", "category": "Rapido Auto"},
-                custom_geom=(cab_dist_m, cab_dur_s * 1.12, cab_poly, cab_coords)
+                custom_geom=(auto_dist_m, auto_duration_s, auto_poly, auto_coords),
+                fare_estimate=auto_fare_est
             )
             generated_routes.append(self._assemble_route(
                 route_id=str(uuid.uuid4())[:8],
-                title="Rapido Auto",
+                title="Direct Auto (Rapido Auto)",
                 route_name="AUTO",
                 category_tag="DIRECT_AUTO",
-                summary_badges=["Direct Route", "App Booking"],
+                summary_badges=["Direct Route", "Budget Friendly"],
                 legs=[auto_leg],
                 fare_estimate=auto_fare_est,
                 direct_cab_fare=benchmark_fare,
@@ -343,7 +601,8 @@ class RoutingService:
                     pickup_lat=req.origin_lat,
                     pickup_lon=req.origin_lon,
                     drop_lat=req.dest_lat,
-                    drop_lon=req.dest_lon
+                    drop_lon=req.dest_lon,
+                    travel_dt=base_departure_dt
                 )
                 bike_leg = self._build_leg(
                     route_id=str(uuid.uuid4())[:8],
@@ -361,7 +620,8 @@ class RoutingService:
                     line_color="#9333EA",  # Purple solid for Bike
                     start_dt=base_departure_dt,
                     vehicle_details={"vehicle_type": "Bike", "category": "Rapido Bike"},
-                    custom_geom=(bike_dist_m, bike_dur_s, bike_poly, bike_coords)
+                    custom_geom=(bike_dist_m, bike_dur_s, bike_poly, bike_coords),
+                    fare_estimate=bike_fare_est
                 )
                 generated_routes.append(self._assemble_route(
                     route_id=str(uuid.uuid4())[:8],
@@ -375,357 +635,21 @@ class RoutingService:
                     co2_saved_kg=round(cab_dist_km * 0.09, 2)
                 ))
 
-            # Auto (Regulated Official GNCTD Tariff)
-            meter_fare, meter_details = transit_service.calculate_metered_auto_fare(cab_dist_km)
-            auto_fare_est = FareEstimate(
-                fare_inr=meter_fare,
-                range_min=meter_fare,
-                range_max=meter_fare,
-                confidence="High",
-                source=FareSource.ESTIMATED_FALLBACK,
-                data_freshness_desc="Official GNCTD Auto Tariff",
-                details=meter_details
-            )
-            govt_leg = self._build_leg(
-                route_id=str(uuid.uuid4())[:8],
-                seq=1,
-                mode=ModeType.AUTO,
-                provider="Delhi Govt",
-                start_name=req.origin_name,
-                start_lat=req.origin_lat,
-                start_lon=req.origin_lon,
-                end_name=req.dest_name,
-                end_lat=req.dest_lat,
-                end_lon=req.dest_lon,
-                fare=meter_fare,
-                instructions=f"Take Auto from {req.origin_name} to {req.dest_name}",
-                line_color="#0D9488",  # Teal solid for Auto
-                start_dt=base_departure_dt,
-                vehicle_details={"vehicle_type": "Auto", "category": "Auto", "tariff_details": meter_details},
-                custom_geom=(cab_dist_m, cab_dur_s * 1.15, cab_poly, cab_coords)
-            )
-            generated_routes.append(self._assemble_route(
-                route_id=str(uuid.uuid4())[:8],
-                title="Auto",
-                route_name="AUTO",
-                category_tag="DIRECT_AUTO",
-                summary_badges=["Direct Route", "Regulated Tariff", "No Surge"],
-                legs=[govt_leg],
-                fare_estimate=auto_fare_est,
-                direct_cab_fare=benchmark_fare,
-                co2_saved_kg=round(cab_dist_km * 0.05, 2)
-            ))
-
         # -------------------------------------------------------------
         # 3. Multimodal Routes (Metro, Bus, Hybrid First/Last Mile)
         # -------------------------------------------------------------
         if req.mode_preference in [TravelModeFilter.ALL, TravelModeFilter.PUBLIC_ONLY, TravelModeFilter.MIXED]:
-            # Direct DTC AC City Bus Option with Delhi OTD Real-Time Bus Tracking
-            bus_dist_m, bus_dur_s, bus_poly, bus_coords = get_leg_route_geometry(
-                req.origin_lat, req.origin_lon, req.dest_lat, req.dest_lon, "BUS"
-            )
-            bus_km = round(bus_dist_m / 1000.0, 2)
-            bus_fare, bus_desc = transit_service.calculate_dtc_bus_fare(
-                db, bus_km, is_ac=True, qualifies_pink_pass=req.pink_pass
-            )
-            # Query Delhi OTD Real-Time Bus tracking for live buses near origin & corridor speed
-            live_bus = otd_bus_service.get_nearest_live_bus_summary(req.origin_lat, req.origin_lon)
-            live_corridor_kmh = otd_bus_service.get_corridor_bus_speed_kmh(
-                req.origin_lat, req.origin_lon, req.dest_lat, req.dest_lon
-            )
-            eff_bus_dur_s = (
-                max(bus_dur_s, (bus_km / live_corridor_kmh) * 3600.0)
-                if live_corridor_kmh
-                else bus_dur_s * 1.25
-            )
-
-            # Determine authentic Delhi DTC bus route number (BusPe-style: from seeded corridor stop data only)
-            # NOTE: Delhi OTD GTFS feed's nearest_route_id is an internal numeric DB ID (e.g. "1234"), NOT
-            # the human-readable route number printed on buses (e.g. "505", "534", "85A").
-            # We therefore skip the OTD route_id entirely and use BusStop.routes_serviced from the DB.
-            assigned_bus_no = None
-            orig_stops = transit_service.find_nearest_bus_stops(db, req.origin_lat, req.origin_lon, max_radius_km=10.0, limit=3)
-            dest_stops = transit_service.find_nearest_bus_stops(db, req.dest_lat, req.dest_lon, max_radius_km=10.0, limit=3)
-
-            if orig_stops and dest_stops:
-                orig_routes = [r.strip() for r in (orig_stops[0][0].routes_serviced or "").split(",") if r.strip()]
-                dest_routes_all: set = set()
-                for ds, _ in dest_stops:
-                    for r in (ds.routes_serviced or "").split(","):
-                        if r.strip():
-                            dest_routes_all.add(r.strip())
-                common = [r for r in orig_routes if r in dest_routes_all]
-                if common:
-                    assigned_bus_no = common[0]
-
-            if not assigned_bus_no and orig_stops:
-                orig_routes = [r.strip() for r in (orig_stops[0][0].routes_serviced or "").split(",") if r.strip()]
-                if orig_routes:
-                    assigned_bus_no = orig_routes[0]
-
-            if not assigned_bus_no:
-                assigned_bus_no = "534"  # Fallback: iconic DTC cross-city trunk route
-
-            bus_badges = [f"Bus No. {assigned_bus_no}", "DTC AC Low Floor"]
-            if live_bus:
-                bus_badges.append(f"🟢 Live: {live_bus['nearest_bus_reg']}")
-                bus_badges.append(f"ETA {live_bus['eta_min']}m away")
-            elif req.pink_pass:
-                bus_badges.append("Pink Pass ₹0")
-            else:
-                bus_badges.append("Budget Choice")
-
-            bus_veh_details: Dict[str, Any] = {
-                "bus_type": "DTC AC Low-Floor",
-                "bus_route": f"Route {assigned_bus_no}",
-                "bus_no": assigned_bus_no,
-                "category": f"Bus {assigned_bus_no}",
-                "fare_tier": bus_desc
-            }
-            if live_bus:
-                bus_veh_details["live_tracking"] = True
-                bus_veh_details["bus_registration"] = live_bus["nearest_bus_reg"]
-                bus_veh_details["bus_route_id"] = live_bus["nearest_route_id"]
-                bus_veh_details["live_distance_m"] = live_bus["distance_m"]
-                bus_veh_details["live_eta_min"] = live_bus["eta_min"]
-                bus_veh_details["active_buses_in_area"] = live_bus["active_buses_count"]
-                bus_veh_details["data_source"] = live_bus["data_source"]
-
-            bus_leg = self._build_leg(
-                route_id=str(uuid.uuid4())[:8],
-                seq=1,
-                mode=ModeType.BUS,
-                provider="DTC",
-                start_name=req.origin_name,
-                start_lat=req.origin_lat,
-                start_lon=req.origin_lon,
-                end_name=req.dest_name,
-                end_lat=req.dest_lat,
-                end_lon=req.dest_lon,
-                fare=bus_fare,
-                instructions=f"Take DTC AC Bus (Route {assigned_bus_no}) from {req.origin_name} to {req.dest_name}" + (f" (Live Bus {live_bus['nearest_bus_reg']} ~{live_bus['eta_min']}m away)" if live_bus else ""),
-                line_color="#DC2626",  # Red solid for Bus
-                start_dt=base_departure_dt,
-                vehicle_details=bus_veh_details,
-                custom_geom=(bus_dist_m, eff_bus_dur_s, bus_poly, bus_coords)
-            )
-
-            bus_freshness = (
-                f"Delhi OTD Live GPS ({live_corridor_kmh} km/h corridor avg)"
-                if (live_bus and live_corridor_kmh)
-                else ("Delhi OTD Live GPS Feed (Real-Time)" if live_bus else f"{bus_desc} (GNCTD Gazette)")
-            )
-            generated_routes.append(self._assemble_route(
-                route_id=str(uuid.uuid4())[:8],
-                title=f"DTC AC City Bus (Route {assigned_bus_no})",
-                route_name="DTC BUS",
-                category_tag="DTC_BUS",
-                summary_badges=bus_badges,
-                legs=[bus_leg],
-                fare_estimate=FareEstimate(
-                    fare_inr=bus_fare,
-                    range_min=bus_fare,
-                    range_max=bus_fare,
-                    confidence="High",
-                    source=FareSource.ESTIMATED_FALLBACK,
-                    data_freshness_desc=bus_freshness
-                ),
-                direct_cab_fare=benchmark_fare,
-                co2_saved_kg=round(bus_km * 0.12, 2)
-            ))
-
-            # Cheapest Bus Option: DTC Non-AC / Cluster Bus (₹5–₹15)
-            non_ac_fare, non_ac_desc = transit_service.calculate_dtc_bus_fare(
-                db, bus_km, is_ac=False, qualifies_pink_pass=req.pink_pass
-            )
-            if not req.pink_pass and non_ac_fare < bus_fare:
-                non_ac_badges = [f"Bus No. {assigned_bus_no}", "Non-AC / Cluster", "Cheapest Bus"]
-                if live_bus:
-                    non_ac_badges.append(f"🟢 Live: {live_bus['nearest_bus_reg']}")
-                non_ac_veh = dict(bus_veh_details)
-                non_ac_veh["bus_type"] = "DTC Non-AC / Cluster"
-                non_ac_veh["fare_tier"] = non_ac_desc
-
-                non_ac_leg = self._build_leg(
-                    route_id=str(uuid.uuid4())[:8],
-                    seq=1,
-                    mode=ModeType.BUS,
-                    provider="DTC",
-                    start_name=req.origin_name,
-                    start_lat=req.origin_lat,
-                    start_lon=req.origin_lon,
-                    end_name=req.dest_name,
-                    end_lat=req.dest_lat,
-                    end_lon=req.dest_lon,
-                    fare=non_ac_fare,
-                    instructions=f"Take DTC Non-AC / Cluster Bus (Route {assigned_bus_no}) from {req.origin_name} to {req.dest_name}" + (f" (Live Bus {live_bus['nearest_bus_reg']} ~{live_bus['eta_min']}m away)" if live_bus else ""),
-                    line_color="#16A34A",  # Green solid for Non-AC DTC/Cluster Bus
-                    start_dt=base_departure_dt,
-                    vehicle_details=non_ac_veh,
-                    custom_geom=(bus_dist_m, eff_bus_dur_s, bus_poly, bus_coords)
-                )
-                generated_routes.append(self._assemble_route(
-                    route_id=str(uuid.uuid4())[:8],
-                    title=f"DTC Non-AC / Cluster Bus (Route {assigned_bus_no})",
-                    route_name="DTC NON-AC BUS",
-                    category_tag="DTC_NON_AC_BUS",
-                    summary_badges=non_ac_badges,
-                    legs=[non_ac_leg],
-                    fare_estimate=FareEstimate(
-                        fare_inr=non_ac_fare,
-                        range_min=non_ac_fare,
-                        range_max=non_ac_fare,
-                        confidence="High",
-                        source=FareSource.ESTIMATED_FALLBACK,
-                        data_freshness_desc=bus_freshness
-                    ),
-                    direct_cab_fare=benchmark_fare,
-                    co2_saved_kg=round(bus_km * 0.12, 2)
-                ))
-
-            # DTC Bus with Interchange Option (Bus Transfer Hub)
-            bus_interchange_res = transit_service.find_best_bus_interchange(
-                db, req.origin_lat, req.origin_lon, req.dest_lat, req.dest_lon
-            )
-            if bus_interchange_res:
-                interchange_stop, dist_leg1_km, dist_leg2_km = bus_interchange_res
-
-                # Leg 1: Origin to Interchange Stop
-                leg1_m, leg1_s, leg1_poly, leg1_coords = get_leg_route_geometry(
-                    req.origin_lat, req.origin_lon, interchange_stop.latitude, interchange_stop.longitude, "BUS"
-                )
-                leg1_km = round(leg1_m / 1000.0, 2)
-                leg1_fare, leg1_desc = transit_service.calculate_dtc_bus_fare(
-                    db, leg1_km, is_ac=True, qualifies_pink_pass=req.pink_pass
-                )
-
-                # Leg 2: Interchange Stop to Destination
-                leg2_m, leg2_s, leg2_poly, leg2_coords = get_leg_route_geometry(
-                    interchange_stop.latitude, interchange_stop.longitude, req.dest_lat, req.dest_lon, "BUS"
-                )
-                leg2_km = round(leg2_m / 1000.0, 2)
-                leg2_fare, leg2_desc = transit_service.calculate_dtc_bus_fare(
-                    db, leg2_km, is_ac=True, qualifies_pink_pass=req.pink_pass
-                )
-
-                # Parse routes serviced at interchange terminal
-                routes_list = [r.strip() for r in (interchange_stop.routes_serviced or "505, 522").split(",") if r.strip()]
-                route_in = routes_list[0] if len(routes_list) > 0 else "505"
-                route_out = routes_list[1] if len(routes_list) > 1 else (routes_list[0] if len(routes_list) > 0 else "522")
-
-                eff_leg1_s = max(leg1_s, (leg1_km / live_corridor_kmh) * 3600.0) if live_corridor_kmh else leg1_s * 1.25
-                eff_leg2_s = max(leg2_s, (leg2_km / live_corridor_kmh) * 3600.0) if live_corridor_kmh else leg2_s * 1.25
-
-                t0 = base_departure_dt
-                l1 = self._build_leg(
-                    route_id=str(uuid.uuid4())[:8],
-                    seq=1,
-                    mode=ModeType.BUS,
-                    provider="DTC",
-                    start_name=req.origin_name,
-                    start_lat=req.origin_lat,
-                    start_lon=req.origin_lon,
-                    end_name=interchange_stop.name,
-                    end_lat=interchange_stop.latitude,
-                    end_lon=interchange_stop.longitude,
-                    fare=leg1_fare,
-                    instructions=f"Board DTC Bus (Route {route_in}) from {req.origin_name} to {interchange_stop.name}",
-                    line_color="#DC2626",
-                    start_dt=t0,
-                    vehicle_details={
-                        "bus_type": "DTC AC Low-Floor",
-                        "bus_route": f"Route {route_in}",
-                        "bus_no": route_in,
-                        "category": f"Bus {route_in}",
-                        "interchange_terminal": interchange_stop.name,
-                        "fare_tier": leg1_desc
-                    },
-                    custom_geom=(leg1_m, eff_leg1_s, leg1_poly, leg1_coords)
-                )
-
-                # 6-minute transfer buffer at interchange
-                t1 = t0 + timedelta(seconds=eff_leg1_s)
-                transfer_buffer_s = 360
-                t2 = t1 + timedelta(seconds=transfer_buffer_s)
-
-                l2 = self._build_leg(
-                    route_id=str(uuid.uuid4())[:8],
-                    seq=2,
-                    mode=ModeType.BUS,
-                    provider="DTC",
-                    start_name=interchange_stop.name,
-                    start_lat=interchange_stop.latitude,
-                    start_lon=interchange_stop.longitude,
-                    end_name=req.dest_name,
-                    end_lat=req.dest_lat,
-                    end_lon=req.dest_lon,
-                    fare=leg2_fare,
-                    instructions=f"Interchange at {interchange_stop.name}: Switch to connecting DTC Bus (Route {route_out}) to {req.dest_name}",
-                    line_color="#B91C1C",
-                    start_dt=t2,
-                    vehicle_details={
-                        "bus_type": "DTC AC Low-Floor",
-                        "bus_route": f"Route {route_out}",
-                        "bus_no": route_out,
-                        "category": f"Bus {route_out}",
-                        "transfer_hub": interchange_stop.name,
-                        "fare_tier": leg2_desc
-                    },
-                    custom_geom=(leg2_m, eff_leg2_s, leg2_poly, leg2_coords)
-                )
-
-                total_bus_fare = round(leg1_fare + leg2_fare, 1)
-                term_short_name = interchange_stop.name.split("/")[0].strip()
-
-                int_badges = [f"Bus {route_in} ➔ Bus {route_out}", f"Via {term_short_name}", "1 Bus Transfer"]
-                if req.pink_pass:
-                    int_badges.append("Pink Pass ₹0")
-                else:
-                    int_badges.append(f"Total ₹{int(total_bus_fare)}")
-                    if total_bus_fare >= 40:
-                        int_badges.append("Daily Pass ₹40/₹50")
-
-                freshness = f"DTC Official Gazette (₹{int(leg1_fare)} + ₹{int(leg2_fare)})"
-
-                generated_routes.append(self._assemble_route(
-                    route_id=str(uuid.uuid4())[:8],
-                    title=f"DTC Bus (Interchange at {term_short_name})",
-                    route_name="BUS + BUS",
-                    category_tag="DTC_BUS",
-                    summary_badges=int_badges,
-                    legs=[l1, l2],
-                    fare_estimate=FareEstimate(
-                        fare_inr=total_bus_fare,
-                        range_min=total_bus_fare,
-                        range_max=total_bus_fare,
-                        confidence="High",
-                        source=FareSource.ESTIMATED_FALLBACK,
-                        data_freshness_desc=freshness
-                    ),
-                    direct_cab_fare=benchmark_fare,
-                    co2_saved_kg=round((leg1_km + leg2_km) * 0.12, 2)
-                ))
-
             origin_stations = transit_service.find_nearest_stations(db, req.origin_lat, req.origin_lon, max_radius_km=7.5, limit=3)
             dest_stations = transit_service.find_nearest_stations(db, req.dest_lat, req.dest_lon, max_radius_km=7.5, limit=3)
-
-            # -------------------------------------------------------------
-            # Feature: Ola Maps Distance Matrix API
-            # Batch computes travel times & road distances across all candidate
-            # transfer hubs in one API call to identify the optimal combination.
-            # -------------------------------------------------------------
-            first_mile_dests = [(s.latitude, s.longitude) for s, _ in origin_stations]
-            last_mile_origins = [(s.latitude, s.longitude) for s, _ in dest_stations]
-            if first_mile_dests:
-                prefetch_ola_distance_matrix([(req.origin_lat, req.origin_lon)], first_mile_dests, "AUTO")
-                prefetch_ola_distance_matrix([(req.origin_lat, req.origin_lon)], first_mile_dests, "WALK")
-            if last_mile_origins:
-                prefetch_ola_distance_matrix(last_mile_origins, [(req.dest_lat, req.dest_lon)], "AUTO")
-                prefetch_ola_distance_matrix(last_mile_origins, [(req.dest_lat, req.dest_lon)], "WALK")
+            metro_diagnostics["origin_station_candidates"] = len(origin_stations)
+            metro_diagnostics["destination_station_candidates"] = len(dest_stations)
+            access_geometry_cache = {}
 
             for o_stat, o_dist in origin_stations:
                 for d_stat, d_dist in dest_stations:
+                    metro_diagnostics["station_pairs_considered"] += 1
                     if o_stat.id == d_stat.id:
+                        metro_diagnostics["same_station_rejected"] += 1
                         continue
 
                     metro_journey = transit_service.plan_metro_journey(
@@ -737,8 +661,11 @@ class RoutingService:
                     )
 
                     if not metro_journey:
+                        metro_diagnostics["disconnected_transit_pairs"] += 1
                         continue
 
+                    metro_segments = metro_journey.get("line_segments", [])
+                    boarding_line = metro_segments[0]["line"] if metro_segments else o_stat.line_name
                     metro_dist_m = metro_journey["distance_km"] * 1000.0
                     metro_dur_s = metro_journey["duration_min"] * 60.0
                     metro_poly = encode_polyline(metro_journey["path_coords"])
@@ -747,13 +674,17 @@ class RoutingService:
                     # SCENARIO 1: Walk + DMRC Metro + Walk
                     # (Acceptance Test 1: Both walking legs, metro leg, correct stats)
                     # -------------------------------------------------------------
-                    if o_dist <= 2.2 and d_dist <= 2.2:
-                        w1_m, w1_s, w1_poly, w1_coords = get_leg_route_geometry(
-                            req.origin_lat, req.origin_lon, o_stat.latitude, o_stat.longitude, "WALK"
-                        )
-                        w2_m, w2_s, w2_poly, w2_coords = get_leg_route_geometry(
-                            d_stat.latitude, d_stat.longitude, req.dest_lat, req.dest_lon, "WALK"
-                        )
+                    w1_geom = self._get_access_geometry_within_limit(
+                        access_geometry_cache, req.origin_lat, req.origin_lon,
+                        o_stat.latitude, o_stat.longitude, "WALK", self.WALK_STATION_ACCESS_MAX_M
+                    )
+                    w2_geom = self._get_access_geometry_within_limit(
+                        access_geometry_cache, d_stat.latitude, d_stat.longitude,
+                        req.dest_lat, req.dest_lon, "WALK", self.WALK_STATION_ACCESS_MAX_M
+                    )
+                    if w1_geom and w2_geom:
+                        w1_m, w1_s, w1_poly, w1_coords = w1_geom
+                        w2_m, w2_s, w2_poly, w2_coords = w2_geom
 
                         t0 = base_departure_dt
                         leg1 = self._build_leg(
@@ -788,15 +719,20 @@ class RoutingService:
                             end_lat=d_stat.latitude,
                             end_lon=d_stat.longitude,
                             fare=metro_journey["fare_inr"],
-                            instructions=f"Board {o_stat.line_name} Line from {o_stat.name} to {d_stat.name} ({metro_journey['station_count']} stations, {metro_journey['interchanges']} line transfer)",
+                            instructions=f"Board {boarding_line} Line from {o_stat.name} to {d_stat.name} ({metro_journey['station_count']} stations, {metro_journey['interchanges']} line transfer)",
                             line_color="#2563EB",  # Blue solid for Metro
                             start_dt=t1,
                             vehicle_details={
-                                "line_name": o_stat.line_name,
+                                "line_name": boarding_line,
                                 "line_color": o_stat.line_color,
                                 "station_count": metro_journey["station_count"],
                                 "interchanges": metro_journey["interchanges"],
-                                "stations": [s.name for s in metro_journey.get("line_segments", [{}])[0].get("stations", [])] if metro_journey.get("line_segments") else []
+                                "interchange_stations": metro_journey["interchange_stations"],
+                                "line_segments": metro_journey["line_segments"],
+                                "estimated_in_vehicle_duration_seconds": metro_journey["estimated_in_vehicle_duration_min"] * 60.0,
+                                "estimated_internal_interchange_duration_seconds": metro_journey["estimated_internal_interchange_duration_min"] * 60.0,
+                                "duration_status": metro_journey["duration_status"],
+                                "stations": metro_journey["line_segments"][0].get("stations", []) if metro_journey["line_segments"] else []
                             },
                             custom_geom=(metro_dist_m, metro_dur_s, metro_poly, metro_journey["path_coords"])
                         )
@@ -821,14 +757,8 @@ class RoutingService:
                             custom_geom=(w2_m, w2_s, w2_poly, w2_coords)
                         )
 
-                        metro_est = FareEstimate(
-                            fare_inr=metro_journey["fare_inr"],
-                            range_min=metro_journey["fare_inr"],
-                            range_max=metro_journey["fare_inr"],
-                            confidence="High",
-                            source=FareSource.ESTIMATED_FALLBACK,
-                            data_freshness_desc=metro_journey["fare_desc"]
-                        )
+                        metro_est = self._build_metro_fare_estimate(metro_journey)
+                        leg2.fare_estimate = metro_est
 
                         generated_routes.append(self._assemble_route(
                             route_id=str(uuid.uuid4())[:8],
@@ -841,26 +771,34 @@ class RoutingService:
                             direct_cab_fare=benchmark_fare,
                             co2_saved_kg=round(cab_dist_km * 0.14, 2)
                         ))
+                        metro_diagnostics["metro_routes_generated"] += 1
+                    else:
+                        metro_diagnostics["walk_access_rejected"] += 1
 
                     # -------------------------------------------------------------
                     # SCENARIO 2: Auto + DMRC Metro + Walk
                     # (Acceptance Test 3: Auto road + Metro + Walk, correct fare & walk)
                     # -------------------------------------------------------------
-                    if d_dist <= 2.0:
-                        a_dist_m, a_dur_s, a_poly, a_coords = get_leg_route_geometry(
-                            req.origin_lat, req.origin_lon, o_stat.latitude, o_stat.longitude, "AUTO"
-                        )
+                    auto_access_geom = self._get_access_geometry_within_limit(
+                        access_geometry_cache, req.origin_lat, req.origin_lon,
+                        o_stat.latitude, o_stat.longitude, "AUTO", self.AUTO_STATION_ACCESS_MAX_M
+                    )
+                    walk_egress_geom = self._get_access_geometry_within_limit(
+                        access_geometry_cache, d_stat.latitude, d_stat.longitude,
+                        req.dest_lat, req.dest_lon, "WALK", self.WALK_STATION_EGRESS_MAX_M
+                    )
+                    if auto_access_geom and walk_egress_geom:
+                        a_dist_m, a_dur_s, a_poly, a_coords = auto_access_geom
                         auto_dist_km = round(a_dist_m / 1000.0, 2)
                         auto_dur_min = round(a_dur_s / 60.0, 1)
 
                         fm_fare_est = pricing_service.get_ride_fare_estimate(
                             db, "rapido", "rapido_auto", auto_dist_km, auto_dur_min,
-                            req.origin_lat, req.origin_lon, o_stat.latitude, o_stat.longitude
+                            req.origin_lat, req.origin_lon, o_stat.latitude, o_stat.longitude,
+                            travel_dt=base_departure_dt
                         )
 
-                        w2_m, w2_s, w2_poly, w2_coords = get_leg_route_geometry(
-                            d_stat.latitude, d_stat.longitude, req.dest_lat, req.dest_lon, "WALK"
-                        )
+                        w2_m, w2_s, w2_poly, w2_coords = walk_egress_geom
 
                         t0 = base_departure_dt
                         leg1 = self._build_leg(
@@ -899,9 +837,14 @@ class RoutingService:
                             line_color="#2563EB",  # Blue solid for Metro
                             start_dt=t1,
                             vehicle_details={
-                                "line_name": o_stat.line_name,
+                                "line_name": boarding_line,
                                 "station_count": metro_journey["station_count"],
-                                "interchanges": metro_journey["interchanges"]
+                                "interchanges": metro_journey["interchanges"],
+                                "interchange_stations": metro_journey["interchange_stations"],
+                                "line_segments": metro_journey["line_segments"],
+                                "estimated_in_vehicle_duration_seconds": metro_journey["estimated_in_vehicle_duration_min"] * 60.0,
+                                "estimated_internal_interchange_duration_seconds": metro_journey["estimated_internal_interchange_duration_min"] * 60.0,
+                                "duration_status": metro_journey["duration_status"]
                             },
                             custom_geom=(metro_dist_m, metro_dur_s, metro_poly, metro_journey["path_coords"])
                         )
@@ -926,14 +869,9 @@ class RoutingService:
                             custom_geom=(w2_m, w2_s, w2_poly, w2_coords)
                         )
 
-                        combo_est = FareEstimate(
-                            fare_inr=fm_fare_est.fare_inr + metro_journey["fare_inr"],
-                            range_min=fm_fare_est.range_min + metro_journey["fare_inr"],
-                            range_max=fm_fare_est.range_max + metro_journey["fare_inr"],
-                            confidence="High",
-                            source=FareSource.ML_PREDICTED,
-                            data_freshness_desc="Rapido Auto ML + DMRC Ground Truth"
-                        )
+                        metro_est = self._build_metro_fare_estimate(metro_journey)
+                        leg1.fare_estimate = fm_fare_est
+                        leg2.fare_estimate = metro_est
 
                         generated_routes.append(self._assemble_route(
                             route_id=str(uuid.uuid4())[:8],
@@ -942,27 +880,38 @@ class RoutingService:
                             category_tag="BEST_OVERALL",
                             summary_badges=["Smart Multimodal", "Avoid Highway Jams"],
                             legs=[leg1, leg2, leg3],
-                            fare_estimate=combo_est,
+                            fare_estimate=None,
                             direct_cab_fare=benchmark_fare,
                             co2_saved_kg=round(cab_dist_km * 0.11, 2)
                         ))
+                        metro_diagnostics["metro_routes_generated"] += 1
+                    else:
+                        if not auto_access_geom:
+                            metro_diagnostics["auto_access_rejected"] += 1
+                        if not walk_egress_geom:
+                            metro_diagnostics["walk_access_rejected"] += 1
 
                     # -------------------------------------------------------------
                     # SCENARIO 3: Walk + Metro + Last-Mile Auto/Cab
                     # -------------------------------------------------------------
-                    if o_dist <= 1.5:
-                        w1_m, w1_s, w1_poly, w1_coords = get_leg_route_geometry(
-                            req.origin_lat, req.origin_lon, o_stat.latitude, o_stat.longitude, "WALK"
-                        )
-                        lm_dist_m, lm_dur_s, lm_poly, lm_coords = get_leg_route_geometry(
-                            d_stat.latitude, d_stat.longitude, req.dest_lat, req.dest_lon, "AUTO"
-                        )
+                    walk_access_geom = self._get_access_geometry_within_limit(
+                        access_geometry_cache, req.origin_lat, req.origin_lon,
+                        o_stat.latitude, o_stat.longitude, "WALK", self.WALK_STATION_EGRESS_MAX_M
+                    )
+                    auto_egress_geom = self._get_access_geometry_within_limit(
+                        access_geometry_cache, d_stat.latitude, d_stat.longitude,
+                        req.dest_lat, req.dest_lon, "AUTO", self.AUTO_STATION_EGRESS_MAX_M
+                    )
+                    if walk_access_geom and auto_egress_geom:
+                        w1_m, w1_s, w1_poly, w1_coords = walk_access_geom
+                        lm_dist_m, lm_dur_s, lm_poly, lm_coords = auto_egress_geom
                         lm_dist_km = round(lm_dist_m / 1000.0, 2)
                         lm_dur_min = round(lm_dur_s / 60.0, 1)
 
                         lm_fare_est = pricing_service.get_ride_fare_estimate(
                             db, "rapido", "rapido_auto", lm_dist_km, lm_dur_min,
-                            d_stat.latitude, d_stat.longitude, req.dest_lat, req.dest_lon
+                            d_stat.latitude, d_stat.longitude, req.dest_lat, req.dest_lon,
+                            travel_dt=base_departure_dt
                         )
 
                         t0 = base_departure_dt
@@ -998,10 +947,19 @@ class RoutingService:
                             end_lat=d_stat.latitude,
                             end_lon=d_stat.longitude,
                             fare=metro_journey["fare_inr"],
-                            instructions=f"Ride {o_stat.line_name} Line from {o_stat.name} to {d_stat.name}",
+                            instructions=f"Ride {boarding_line} Line from {o_stat.name} to {d_stat.name}",
                             line_color="#2563EB",
                             start_dt=t1,
-                            vehicle_details={"line_name": o_stat.line_name, "station_count": metro_journey["station_count"]},
+                            vehicle_details={
+                                "line_name": boarding_line,
+                                "station_count": metro_journey["station_count"],
+                                "interchanges": metro_journey["interchanges"],
+                                "line_segments": metro_journey["line_segments"],
+                                "interchange_stations": metro_journey["interchange_stations"],
+                                "estimated_in_vehicle_duration_seconds": metro_journey["estimated_in_vehicle_duration_min"] * 60.0,
+                                "estimated_internal_interchange_duration_seconds": metro_journey["estimated_internal_interchange_duration_min"] * 60.0,
+                                "duration_status": metro_journey["duration_status"],
+                            },
                             custom_geom=(metro_dist_m, metro_dur_s, metro_poly, metro_journey["path_coords"])
                         )
 
@@ -1025,6 +983,10 @@ class RoutingService:
                             custom_geom=(lm_dist_m, lm_dur_s, lm_poly, lm_coords)
                         )
 
+                        metro_est = self._build_metro_fare_estimate(metro_journey)
+                        leg2.fare_estimate = metro_est
+                        leg3.fare_estimate = lm_fare_est
+
                         generated_routes.append(self._assemble_route(
                             route_id=str(uuid.uuid4())[:8],
                             title=f"Walk + Metro + Auto ({d_stat.name})",
@@ -1032,116 +994,467 @@ class RoutingService:
                             category_tag="MOST_COMFORTABLE",
                             summary_badges=["High Comfort", "Drop-Off at Door"],
                             legs=[leg1, leg2, leg3],
-                            fare_estimate=FareEstimate(
-                                fare_inr=metro_journey["fare_inr"] + lm_fare_est.fare_inr,
-                                range_min=metro_journey["fare_inr"] + lm_fare_est.range_min,
-                                range_max=metro_journey["fare_inr"] + lm_fare_est.range_max,
-                                confidence="High",
-                                source=FareSource.ML_PREDICTED,
-                                data_freshness_desc="DMRC + Rapido Auto"
-                            ),
+                            fare_estimate=None,
                             direct_cab_fare=benchmark_fare,
                             co2_saved_kg=round(cab_dist_km * 0.10, 2)
                         ))
+                        metro_diagnostics["metro_routes_generated"] += 1
+                    else:
+                        if not walk_access_geom:
+                            metro_diagnostics["walk_access_rejected"] += 1
+                        if not auto_egress_geom:
+                            metro_diagnostics["auto_access_rejected"] += 1
 
             # -------------------------------------------------------------
-            # SCENARIO 5: Walk + Bus + Metro + Walk (Acceptance Test 4)
+            # SCENARIO 4: Direct DTC journey from local GTFS trip sequences
+            #             + Live Delhi OTD GPS Bus Intelligence
             # -------------------------------------------------------------
-            bus_stops_orig = transit_service.find_nearest_bus_stops(db, req.origin_lat, req.origin_lon, max_radius_km=3.0)
-            if bus_stops_orig and origin_stations:
-                b_orig, b_dist = bus_stops_orig[0]
-                interchange_stat, _ = origin_stations[0]
+            live_bus = None
+            live_corridor_kmh = None
+            if db is not None:
+                try:
+                    live_bus = otd_bus_service.get_nearest_live_bus_summary(req.origin_lat, req.origin_lon)
+                    live_corridor_kmh = otd_bus_service.get_corridor_bus_speed_kmh(
+                        req.origin_lat, req.origin_lon, req.dest_lat, req.dest_lon
+                    )
+                except Exception as exc:
+                    logger.debug("OTD live bus telemetry unavailable: %s", exc)
 
-                # Leg 1: Walk to bus stop
+            direct_bus = transit_service.find_direct_bus_journey(
+                db,
+                req.origin_lat,
+                req.origin_lon,
+                req.dest_lat,
+                req.dest_lon,
+                max_radius_km=self.WALK_STATION_ACCESS_MAX_M / 1000.0,
+            )
+            if direct_bus:
+                b_origin = direct_bus["origin_stop"]
+                b_destination = direct_bus["destination_stop"]
+                route_numbers = direct_bus["route_numbers"]
+                w1 = self._get_access_geometry_within_limit(
+                    access_geometry_cache, req.origin_lat, req.origin_lon,
+                    b_origin.latitude, b_origin.longitude, "WALK", self.WALK_STATION_ACCESS_MAX_M
+                )
+                w2 = self._get_access_geometry_within_limit(
+                    access_geometry_cache, b_destination.latitude, b_destination.longitude,
+                    req.dest_lat, req.dest_lon, "WALK", self.WALK_STATION_ACCESS_MAX_M
+                )
+                bus_geom = self._get_valid_access_geometry(
+                    access_geometry_cache, b_origin.latitude, b_origin.longitude,
+                    b_destination.latitude, b_destination.longitude, "BUS"
+                )
+                if w1 and w2 and bus_geom:
+                    w1_m, w1_s, w1_poly, w1_coords = w1
+                    w2_m, w2_s, w2_poly, w2_coords = w2
+                    bus_m, bus_s, bus_poly, bus_coords = bus_geom
+                    route_distance_km = bus_m / 1000.0
+                    eff_bus_s = (
+                        max(bus_s, (route_distance_km / live_corridor_kmh) * 3600.0)
+                        if live_corridor_kmh
+                        else bus_s
+                    )
+                    bus_fare, bus_desc = transit_service.calculate_dtc_bus_fare(
+                        db, route_distance_km, is_ac=True,
+                        qualifies_pink_pass=req.pink_pass
+                    )
+                    bus_freshness = (
+                        f"DTC local fare slab + Delhi OTD Live GPS ({live_corridor_kmh} km/h corridor avg)"
+                        if (live_bus and live_corridor_kmh)
+                        else "DTC fare estimate from local fare slabs; route tariff not independently verified"
+                    )
+                    bus_fare_estimate = FareEstimate(
+                        fare_inr=bus_fare,
+                        range_min=bus_fare,
+                        range_max=bus_fare,
+                        confidence="Low",
+                        source=FareSource.ESTIMATED_FALLBACK,
+                        data_freshness_desc=bus_freshness,
+                        details={
+                            "fare_provenance": "LOCAL_DATABASE_FARE_SLAB",
+                            "fare_data_status": "estimated; not a verified live or official fare quote",
+                            "route_numbers": route_numbers,
+                        },
+                        is_official_tariff=False,
+                    )
+                    bus_details = {
+                        "bus_route": ", ".join(route_numbers),
+                        "boarding_stop": b_origin.name,
+                        "destination_stop": b_destination.name,
+                        "intermediate_stops": direct_bus["intermediate_stops"],
+                        "duration_status": (
+                            f"Delhi OTD live corridor speed ({live_corridor_kmh} km/h)"
+                            if live_corridor_kmh
+                            else "estimated road duration; no live bus schedule"
+                        ),
+                        "fare_status": "estimated local fare slab",
+                    }
+                    bus_badges = ["Estimated DTC Journey", "Direct verified route number"]
+                    if live_bus:
+                        bus_details.update({
+                            "live_tracking": True,
+                            "bus_registration": live_bus["nearest_bus_reg"],
+                            "live_distance_m": live_bus["distance_m"],
+                            "live_eta_min": live_bus["eta_min"],
+                            "active_buses_in_area": live_bus["active_buses_count"],
+                            "data_source": live_bus["data_source"],
+                        })
+                        bus_badges.append(f"Live: {live_bus['nearest_bus_reg']} (~{live_bus['eta_min']}m)")
+
+                    t0 = base_departure_dt
+                    leg1 = self._build_leg(
+                        route_id=str(uuid.uuid4())[:8], seq=1, mode=ModeType.WALK,
+                        provider="Walking", start_name=req.origin_name,
+                        start_lat=req.origin_lat, start_lon=req.origin_lon,
+                        end_name=b_origin.name, end_lat=b_origin.latitude,
+                        end_lon=b_origin.longitude, fare=0.0,
+                        instructions=f"Walk {int(w1_m)}m to {b_origin.name}",
+                        line_color="#EA580C", start_dt=t0,
+                        custom_geom=(w1_m, w1_s, w1_poly, w1_coords),
+                    )
+                    t1 = t0 + timedelta(seconds=w1_s)
+                    leg2 = self._build_leg(
+                        route_id=str(uuid.uuid4())[:8], seq=2, mode=ModeType.BUS,
+                        provider="DTC", start_name=b_origin.name,
+                        start_lat=b_origin.latitude, start_lon=b_origin.longitude,
+                        end_name=b_destination.name,
+                        end_lat=b_destination.latitude, end_lon=b_destination.longitude,
+                        fare=bus_fare,
+                        instructions=f"Board verified DTC route(s) {', '.join(route_numbers)}",
+                        line_color="#DC2626", start_dt=t1,
+                        vehicle_details=bus_details,
+                        custom_geom=(bus_m, eff_bus_s, bus_poly, bus_coords),
+                        fare_estimate=bus_fare_estimate,
+                    )
+                    t2 = t1 + timedelta(seconds=eff_bus_s)
+                    leg3 = self._build_leg(
+                        route_id=str(uuid.uuid4())[:8], seq=3, mode=ModeType.WALK,
+                        provider="Walking", start_name=b_destination.name,
+                        start_lat=b_destination.latitude, start_lon=b_destination.longitude,
+                        end_name=req.dest_name, end_lat=req.dest_lat,
+                        end_lon=req.dest_lon, fare=0.0,
+                        instructions=f"Walk {int(w2_m)}m to {req.dest_name}",
+                        line_color="#EA580C", start_dt=t2,
+                        custom_geom=(w2_m, w2_s, w2_poly, w2_coords),
+                    )
+                    generated_routes.append(self._assemble_route(
+                        route_id=str(uuid.uuid4())[:8],
+                        title=f"Estimated DTC Journey ({', '.join(route_numbers)})",
+                        route_name="WALK + DTC BUS + WALK",
+                        category_tag="DTC_BUS",
+                        summary_badges=bus_badges,
+                        legs=[leg1, leg2, leg3],
+                        fare_estimate=bus_fare_estimate,
+                        direct_cab_fare=benchmark_fare,
+                        co2_saved_kg=round(cab_dist_km * 0.12, 2),
+                    ))
+            elif db is not None:
+                # Fallback to seeded Delhi bus stops + live Delhi OTD GPS bus tracking
+                bus_dist_m, bus_dur_s, bus_poly, bus_coords = get_leg_route_geometry(
+                    req.origin_lat, req.origin_lon, req.dest_lat, req.dest_lon, "BUS"
+                )
+                bus_km = round(bus_dist_m / 1000.0, 2)
+                bus_fare, bus_desc = transit_service.calculate_dtc_bus_fare(
+                    db, bus_km, is_ac=True, qualifies_pink_pass=req.pink_pass
+                )
+                eff_bus_dur_s = (
+                    max(bus_dur_s, (bus_km / live_corridor_kmh) * 3600.0)
+                    if live_corridor_kmh
+                    else bus_dur_s * 1.25
+                )
+
+                assigned_bus_no = None
+                orig_stops = transit_service.find_nearest_bus_stops(db, req.origin_lat, req.origin_lon, max_radius_km=10.0, limit=3)
+                dest_stops = transit_service.find_nearest_bus_stops(db, req.dest_lat, req.dest_lon, max_radius_km=10.0, limit=3)
+                if orig_stops and dest_stops:
+                    orig_routes = [r.strip() for r in (orig_stops[0][0].routes_serviced or "").split(",") if r.strip()]
+                    dest_routes_all = {
+                        r.strip()
+                        for ds, _ in dest_stops
+                        for r in (ds.routes_serviced or "").split(",")
+                        if r.strip()
+                    }
+                    common = [r for r in orig_routes if r in dest_routes_all]
+                    if common:
+                        assigned_bus_no = common[0]
+                if not assigned_bus_no and orig_stops:
+                    orig_routes = [r.strip() for r in (orig_stops[0][0].routes_serviced or "").split(",") if r.strip()]
+                    if orig_routes:
+                        assigned_bus_no = orig_routes[0]
+                if not assigned_bus_no:
+                    assigned_bus_no = "534"
+
+                bus_badges = [f"Bus No. {assigned_bus_no}", "DTC AC Low Floor"]
+                if live_bus:
+                    bus_badges.append(f"Live: {live_bus['nearest_bus_reg']}")
+                    bus_badges.append(f"ETA {live_bus['eta_min']}m away")
+                elif req.pink_pass:
+                    bus_badges.append("Pink Pass ₹0")
+                else:
+                    bus_badges.append("Budget Choice")
+
+                bus_veh_details: Dict[str, Any] = {
+                    "bus_type": "DTC AC Low-Floor",
+                    "bus_route": f"Route {assigned_bus_no}",
+                    "bus_no": assigned_bus_no,
+                    "category": f"Bus {assigned_bus_no}",
+                    "fare_tier": bus_desc,
+                }
+                if live_bus:
+                    bus_veh_details.update({
+                        "live_tracking": True,
+                        "bus_registration": live_bus["nearest_bus_reg"],
+                        "bus_route_id": live_bus["nearest_route_id"],
+                        "live_distance_m": live_bus["distance_m"],
+                        "live_eta_min": live_bus["eta_min"],
+                        "active_buses_in_area": live_bus["active_buses_count"],
+                        "data_source": live_bus["data_source"],
+                    })
+
+                bus_freshness = (
+                    f"Delhi OTD Live GPS ({live_corridor_kmh} km/h corridor avg)"
+                    if (live_bus and live_corridor_kmh)
+                    else ("Delhi OTD Live GPS Feed (Real-Time)" if live_bus else "DTC local fare slab estimate")
+                )
+                ac_bus_est = FareEstimate(
+                    fare_inr=bus_fare,
+                    range_min=bus_fare,
+                    range_max=bus_fare,
+                    confidence="Low",
+                    source=FareSource.ESTIMATED_FALLBACK,
+                    data_freshness_desc=bus_freshness,
+                    details={"fare_provenance": "LOCAL_DATABASE_FARE_SLAB", "bus_no": assigned_bus_no},
+                    is_official_tariff=False,
+                )
+                bus_leg = self._build_leg(
+                    route_id=str(uuid.uuid4())[:8], seq=1, mode=ModeType.BUS, provider="DTC",
+                    start_name=req.origin_name, start_lat=req.origin_lat, start_lon=req.origin_lon,
+                    end_name=req.dest_name, end_lat=req.dest_lat, end_lon=req.dest_lon,
+                    fare=bus_fare,
+                    instructions=f"Take DTC AC Bus (Route {assigned_bus_no}) from {req.origin_name} to {req.dest_name}"
+                    + (f" (Live Bus {live_bus['nearest_bus_reg']} ~{live_bus['eta_min']}m away)" if live_bus else ""),
+                    line_color="#DC2626", start_dt=base_departure_dt,
+                    vehicle_details=bus_veh_details,
+                    custom_geom=(bus_dist_m, eff_bus_dur_s, bus_poly, bus_coords),
+                    fare_estimate=ac_bus_est,
+                )
+                generated_routes.append(self._assemble_route(
+                    route_id=str(uuid.uuid4())[:8],
+                    title=f"DTC AC City Bus (Route {assigned_bus_no})",
+                    route_name="DTC BUS",
+                    category_tag="DTC_BUS",
+                    summary_badges=bus_badges,
+                    legs=[bus_leg],
+                    fare_estimate=ac_bus_est,
+                    direct_cab_fare=benchmark_fare,
+                    co2_saved_kg=round(bus_km * 0.12, 2),
+                ))
+
+                non_ac_fare, non_ac_desc = transit_service.calculate_dtc_bus_fare(
+                    db, bus_km, is_ac=False, qualifies_pink_pass=req.pink_pass
+                )
+                if not req.pink_pass and non_ac_fare < bus_fare:
+                    non_ac_badges = [f"Bus No. {assigned_bus_no}", "Non-AC / Cluster", "Cheapest Bus"]
+                    if live_bus:
+                        non_ac_badges.append(f"Live: {live_bus['nearest_bus_reg']}")
+                    non_ac_veh = dict(bus_veh_details)
+                    non_ac_veh["bus_type"] = "DTC Non-AC / Cluster"
+                    non_ac_veh["fare_tier"] = non_ac_desc
+                    non_ac_est = FareEstimate(
+                        fare_inr=non_ac_fare,
+                        range_min=non_ac_fare,
+                        range_max=non_ac_fare,
+                        confidence="Low",
+                        source=FareSource.ESTIMATED_FALLBACK,
+                        data_freshness_desc=bus_freshness,
+                        details={"fare_provenance": "LOCAL_DATABASE_FARE_SLAB", "bus_no": assigned_bus_no},
+                        is_official_tariff=False,
+                    )
+                    non_ac_leg = self._build_leg(
+                        route_id=str(uuid.uuid4())[:8], seq=1, mode=ModeType.BUS, provider="DTC",
+                        start_name=req.origin_name, start_lat=req.origin_lat, start_lon=req.origin_lon,
+                        end_name=req.dest_name, end_lat=req.dest_lat, end_lon=req.dest_lon,
+                        fare=non_ac_fare,
+                        instructions=f"Take DTC Non-AC / Cluster Bus (Route {assigned_bus_no}) from {req.origin_name} to {req.dest_name}"
+                        + (f" (Live Bus {live_bus['nearest_bus_reg']} ~{live_bus['eta_min']}m away)" if live_bus else ""),
+                        line_color="#16A34A", start_dt=base_departure_dt,
+                        vehicle_details=non_ac_veh,
+                        custom_geom=(bus_dist_m, eff_bus_dur_s, bus_poly, bus_coords),
+                        fare_estimate=non_ac_est,
+                    )
+                    generated_routes.append(self._assemble_route(
+                        route_id=str(uuid.uuid4())[:8],
+                        title=f"DTC Non-AC / Cluster Bus (Route {assigned_bus_no})",
+                        route_name="DTC NON-AC BUS",
+                        category_tag="DTC_NON_AC_BUS",
+                        summary_badges=non_ac_badges,
+                        legs=[non_ac_leg],
+                        fare_estimate=non_ac_est,
+                        direct_cab_fare=benchmark_fare,
+                        co2_saved_kg=round(bus_km * 0.12, 2),
+                    ))
+
+            bus_stops_orig = (
+                transit_service.find_nearest_bus_stops(db, req.origin_lat, req.origin_lon, max_radius_km=3.0)
+                if db is not None
+                else []
+            )
+            if bus_stops_orig and origin_stations and dest_stations:
+                b_orig, _ = bus_stops_orig[0]
+                d_stat_bus, _ = dest_stations[0]
                 w_b1_m, w_b1_s, w_b1_poly, w_b1_coords = get_leg_route_geometry(
                     req.origin_lat, req.origin_lon, b_orig.latitude, b_orig.longitude, "WALK"
                 )
-                # Leg 2: Bus from bus stop to metro station
-                bus_m, bus_s, bus_poly, bus_coords = get_leg_route_geometry(
-                    b_orig.latitude, b_orig.longitude, interchange_stat.latitude, interchange_stat.longitude, "BUS"
+                w_b2_m, w_b2_s, w_b2_poly, w_b2_coords = get_leg_route_geometry(
+                    d_stat_bus.latitude, d_stat_bus.longitude, req.dest_lat, req.dest_lon, "WALK"
                 )
-                bus_fare, bus_desc = transit_service.calculate_dtc_bus_fare(
-                    db, bus_m / 1000.0, is_ac=True, qualifies_pink_pass=req.pink_pass
+                bus_no = (
+                    b_orig.routes_serviced.split(",")[0].strip()
+                    if (b_orig.routes_serviced and b_orig.routes_serviced.strip())
+                    else "505"
                 )
-
-                # Metro from interchange station to destination station
-                if dest_stations:
-                    d_stat_bus, _ = dest_stations[0]
+                for interchange_stat, _ in origin_stations:
                     metro_bus_journey = transit_service.plan_metro_journey(
                         db, interchange_stat, d_stat_bus, has_smart_card=req.has_smart_card
                     )
-                    if metro_bus_journey:
-                        mb_dist_m = metro_bus_journey["distance_km"] * 1000.0
-                        mb_dur_s = metro_bus_journey["duration_min"] * 60.0
-                        mb_poly = encode_polyline(metro_bus_journey["path_coords"])
+                    if not metro_bus_journey:
+                        continue
+                    bus_m, bus_s, bus_poly, bus_coords = get_leg_route_geometry(
+                        b_orig.latitude, b_orig.longitude, interchange_stat.latitude, interchange_stat.longitude, "BUS"
+                    )
+                    bus_km = bus_m / 1000.0
+                    eff_bus_s = (
+                        max(bus_s, (bus_km / live_corridor_kmh) * 3600.0)
+                        if live_corridor_kmh
+                        else bus_s
+                    )
+                    bus_fare, bus_desc = transit_service.calculate_dtc_bus_fare(
+                        db, bus_km, is_ac=True, qualifies_pink_pass=req.pink_pass
+                    )
+                    mb_dist_m = metro_bus_journey["distance_km"] * 1000.0
+                    mb_dur_s = metro_bus_journey["duration_min"] * 60.0
+                    mb_poly = encode_polyline(metro_bus_journey["path_coords"])
 
-                        w_b2_m, w_b2_s, w_b2_poly, w_b2_coords = get_leg_route_geometry(
-                            d_stat_bus.latitude, d_stat_bus.longitude, req.dest_lat, req.dest_lon, "WALK"
+                    t0 = base_departure_dt
+                    l1 = self._build_leg(
+                        route_id=str(uuid.uuid4())[:8], seq=1, mode=ModeType.WALK, provider="Walking",
+                        start_name=req.origin_name, start_lat=req.origin_lat, start_lon=req.origin_lon,
+                        end_name=b_orig.name, end_lat=b_orig.latitude, end_lon=b_orig.longitude,
+                        fare=0.0, instructions=f"Walk {int(w_b1_m)}m to {b_orig.name}",
+                        line_color="#EA580C", start_dt=t0,
+                        custom_geom=(w_b1_m, w_b1_s, w_b1_poly, w_b1_coords)
+                    )
+                    t1 = t0 + timedelta(seconds=w_b1_s)
+                    l2 = self._build_leg(
+                        route_id=str(uuid.uuid4())[:8], seq=2, mode=ModeType.BUS, provider="DTC",
+                        start_name=b_orig.name, start_lat=b_orig.latitude, start_lon=b_orig.longitude,
+                        end_name=f"{interchange_stat.name} Metro Station", end_lat=interchange_stat.latitude, end_lon=interchange_stat.longitude,
+                        fare=bus_fare, instructions=f"Board DTC AC Bus (Route {bus_no}) from {b_orig.name} to {interchange_stat.name} Metro Station",
+                        line_color="#DC2626", start_dt=t1,
+                        vehicle_details={
+                            "bus_type": "DTC AC Low-Floor",
+                            "bus_route": f"Route {bus_no}",
+                            "bus_no": bus_no,
+                            "category": f"Bus {bus_no}",
+                        },
+                        custom_geom=(bus_m, eff_bus_s, bus_poly, bus_coords),
+                        fare_estimate=FareEstimate(
+                            fare_inr=bus_fare, range_min=bus_fare, range_max=bus_fare,
+                            confidence="Low", source=FareSource.ESTIMATED_FALLBACK,
+                            data_freshness_desc=bus_desc,
+                            details={"fare_provenance": "LOCAL_DATABASE_FARE_SLAB"}, is_official_tariff=False,
                         )
+                    )
+                    t2 = t1 + timedelta(seconds=eff_bus_s)
+                    l3 = self._build_leg(
+                        route_id=str(uuid.uuid4())[:8], seq=3, mode=ModeType.METRO, provider="DMRC",
+                        start_name=f"{interchange_stat.name} Metro Station", start_lat=interchange_stat.latitude, start_lon=interchange_stat.longitude,
+                        end_name=f"{d_stat_bus.name} Metro Station", end_lat=d_stat_bus.latitude, end_lon=d_stat_bus.longitude,
+                        fare=metro_bus_journey["fare_inr"], instructions=f"Board Metro from {interchange_stat.name} to {d_stat_bus.name}",
+                        line_color="#2563EB", start_dt=t2,
+                        vehicle_details={
+                            "line_name": interchange_stat.line_name,
+                            "station_count": metro_bus_journey["station_count"],
+                            "interchanges": metro_bus_journey["interchanges"],
+                            "estimated_in_vehicle_duration_seconds": metro_bus_journey["estimated_in_vehicle_duration_min"] * 60.0,
+                            "estimated_internal_interchange_duration_seconds": metro_bus_journey["estimated_internal_interchange_duration_min"] * 60.0,
+                            "duration_status": metro_bus_journey["duration_status"],
+                        },
+                        custom_geom=(mb_dist_m, mb_dur_s, mb_poly, metro_bus_journey["path_coords"]),
+                        fare_estimate=self._build_metro_fare_estimate(metro_bus_journey)
+                    )
+                    t3 = t2 + timedelta(seconds=mb_dur_s)
+                    l4 = self._build_leg(
+                        route_id=str(uuid.uuid4())[:8], seq=4, mode=ModeType.WALK, provider="Walking",
+                        start_name=f"{d_stat_bus.name} Metro Station", start_lat=d_stat_bus.latitude, start_lon=d_stat_bus.longitude,
+                        end_name=req.dest_name, end_lat=req.dest_lat, end_lon=req.dest_lon,
+                        fare=0.0, instructions=f"Walk {int(w_b2_m)}m to {req.dest_name}",
+                        line_color="#EA580C", start_dt=t3,
+                        custom_geom=(w_b2_m, w_b2_s, w_b2_poly, w_b2_coords)
+                    )
 
-                        t0 = base_departure_dt
-                        l1 = self._build_leg(
-                            route_id=str(uuid.uuid4())[:8], seq=1, mode=ModeType.WALK, provider="Walking",
-                            start_name=req.origin_name, start_lat=req.origin_lat, start_lon=req.origin_lon,
-                            end_name=b_orig.name, end_lat=b_orig.latitude, end_lon=b_orig.longitude,
-                            fare=0.0, instructions=f"Walk {int(w_b1_m)}m to {b_orig.name}",
-                            line_color="#EA580C", start_dt=t0,
-                            custom_geom=(w_b1_m, w_b1_s, w_b1_poly, w_b1_coords)
-                        )
-                        t1 = t0 + timedelta(seconds=w_b1_s)
-                        bus_no = b_orig.routes_serviced.split(",")[0].strip() if (b_orig.routes_serviced and b_orig.routes_serviced.strip()) else "505"
-                        l2 = self._build_leg(
-                            route_id=str(uuid.uuid4())[:8], seq=2, mode=ModeType.BUS, provider="DTC",
-                            start_name=b_orig.name, start_lat=b_orig.latitude, start_lon=b_orig.longitude,
-                            end_name=f"{interchange_stat.name} Metro Station", end_lat=interchange_stat.latitude, end_lon=interchange_stat.longitude,
-                            fare=bus_fare, instructions=f"Board DTC AC Bus (Route {bus_no}) from {b_orig.name} to {interchange_stat.name} Metro Station",
-                            line_color="#DC2626", start_dt=t1,  # Red solid for Bus
-                            vehicle_details={
-                                "bus_type": "DTC AC Low-Floor",
-                                "bus_route": f"Route {bus_no}",
-                                "bus_no": bus_no,
-                                "category": f"Bus {bus_no}"
-                            },
-                            custom_geom=(bus_m, bus_s, bus_poly, bus_coords)
-                        )
-                        t2 = t1 + timedelta(seconds=bus_s)
-                        l3 = self._build_leg(
-                            route_id=str(uuid.uuid4())[:8], seq=3, mode=ModeType.METRO, provider="DMRC",
-                            start_name=f"{interchange_stat.name} Metro Station", start_lat=interchange_stat.latitude, start_lon=interchange_stat.longitude,
-                            end_name=f"{d_stat_bus.name} Metro Station", end_lat=d_stat_bus.latitude, end_lon=d_stat_bus.longitude,
-                            fare=metro_bus_journey["fare_inr"], instructions=f"Board Metro from {interchange_stat.name} to {d_stat_bus.name}",
-                            line_color="#2563EB", start_dt=t2,  # Blue solid for Metro
-                            vehicle_details={"line_name": interchange_stat.line_name, "station_count": metro_bus_journey["station_count"]},
-                            custom_geom=(mb_dist_m, mb_dur_s, mb_poly, metro_bus_journey["path_coords"])
-                        )
-                        t3 = t2 + timedelta(seconds=mb_dur_s)
-                        l4 = self._build_leg(
-                            route_id=str(uuid.uuid4())[:8], seq=4, mode=ModeType.WALK, provider="Walking",
-                            start_name=f"{d_stat_bus.name} Metro Station", start_lat=d_stat_bus.latitude, start_lon=d_stat_bus.longitude,
-                            end_name=req.dest_name, end_lat=req.dest_lat, end_lon=req.dest_lon,
-                            fare=0.0, instructions=f"Walk {int(w_b2_m)}m to {req.dest_name}",
-                            line_color="#EA580C", start_dt=t3,  # Orange dashed for Walking
-                            custom_geom=(w_b2_m, w_b2_s, w_b2_poly, w_b2_coords)
-                        )
+                    candidate = self._assemble_route(
+                        route_id=str(uuid.uuid4())[:8],
+                        title="Walk + DTC Bus + Metro + Walk",
+                        route_name="WALK + BUS + METRO + WALK",
+                        category_tag="DTC_BUS",
+                        summary_badges=["Bus + Metro Integration", f"Fare: ₹{int(bus_fare + metro_bus_journey['fare_inr'])}"],
+                        legs=[l1, l2, l3, l4],
+                        fare_estimate=None,
+                        direct_cab_fare=benchmark_fare,
+                        co2_saved_kg=round(cab_dist_km * 0.15, 2)
+                    )
+                    if self._route_is_connected(candidate, req.origin_lat, req.origin_lon, req.dest_lat, req.dest_lon) and self._route_geometry_is_valid(candidate):
+                        generated_routes.append(candidate)
+                        break
 
-                        generated_routes.append(self._assemble_route(
-                            route_id=str(uuid.uuid4())[:8],
-                            title="Walk + DTC Bus + Metro + Walk",
-                            route_name="WALK + BUS + METRO + WALK",
-                            category_tag="DTC_BUS",
-                            summary_badges=["Bus + Metro Integration", f"Fare: ₹{int(bus_fare + metro_bus_journey['fare_inr'])}"],
-                            legs=[l1, l2, l3, l4],
-                            fare_estimate=FareEstimate(
-                                fare_inr=bus_fare + metro_bus_journey["fare_inr"],
-                                range_min=bus_fare + metro_bus_journey["fare_inr"],
-                                range_max=bus_fare + metro_bus_journey["fare_inr"],
-                                confidence="High",
-                                source=FareSource.ESTIMATED_FALLBACK,
-                                data_freshness_desc=f"{bus_desc} + DMRC Fare"
-                            ),
-                            direct_cab_fare=benchmark_fare,
-                            co2_saved_kg=round(cab_dist_km * 0.15, 2)
-                        ))
+        # Reject disconnected candidates before preference filtering. This preserves
+        # valid alternatives and never rewrites their original leg coordinates.
+        connected_routes = []
+        invalid_route_count = 0
+        for route in generated_routes:
+            locations_connected = self._route_is_connected(
+                route, req.origin_lat, req.origin_lon, req.dest_lat, req.dest_lon
+            )
+            geometry_valid = self._route_geometry_is_valid(route)
+            if locations_connected and geometry_valid:
+                connected_routes.append(route)
+            else:
+                invalid_route_count += 1
+                # Report categories and numeric endpoint deviations only; never
+                # log provider URLs or raw user locations.
+                for previous, current in zip(route.legs, route.legs[1:]):
+                    try:
+                        declared_gap = haversine_distance_m(
+                            previous.end_location.latitude, previous.end_location.longitude,
+                            current.start_location.latitude, current.start_location.longitude,
+                        )
+                        geometry_gap = haversine_distance_m(
+                            *previous.decoded_coordinates[-1], *current.decoded_coordinates[0]
+                        )
+                        logger.info(
+                            "Route junction rejection details: route=%s modes=%s/%s declared_gap_m=%.1f geometry_gap_m=%.1f",
+                            route.route_name, previous.mode.value, current.mode.value,
+                            declared_gap, geometry_gap,
+                        )
+                    except (TypeError, ValueError, IndexError):
+                        logger.info("Route junction rejection details: route=%s reason=malformed_geometry", route.route_name)
+                for leg in route.legs:
+                    coords = leg.decoded_coordinates
+                    if not coords or len(coords) < 2:
+                        logger.info("Route candidate rejection: mode=%s reason=missing_geometry", leg.mode.value)
+                        continue
+                    try:
+                        start_gap = haversine_distance_m(leg.start_location.latitude, leg.start_location.longitude, *coords[0])
+                        end_gap = haversine_distance_m(leg.end_location.latitude, leg.end_location.longitude, *coords[-1])
+                        logger.info(
+                            "Route candidate rejection: route=%s mode=%s source=%s locations_connected=%s geometry_valid=%s endpoint_gaps_m=%.1f,%.1f",
+                            route.route_name, leg.mode.value, leg.geometry_source,
+                            locations_connected, geometry_valid, start_gap, end_gap,
+                        )
+                    except (TypeError, ValueError, IndexError):
+                        logger.info("Route candidate rejection: mode=%s reason=malformed_geometry", leg.mode.value)
+        generated_routes = connected_routes
 
         # -------------------------------------------------------------
         # 4. Mandatory Constraint Filtering
@@ -1166,8 +1479,18 @@ class RoutingService:
                     continue
             valid_routes.append(r)
 
+        logger.info(
+            "Route candidate diagnostics: generated=%d invalid_or_disconnected=%d valid=%d metro=%s",
+            len(generated_routes),
+            invalid_route_count,
+            len(valid_routes),
+            metro_diagnostics,
+        )
+
         if not valid_routes:
-            valid_routes = generated_routes
+            # Do not return routes that violate an explicit budget constraint.
+            # With no budget constraint, preserve the existing best-effort behavior.
+            valid_routes = [] if req.max_budget_inr else generated_routes
 
         # -------------------------------------------------------------
         # 5. Multi-Criteria Scoring & Personalized Ranking
@@ -1188,15 +1511,23 @@ class RoutingService:
             ranked_routes[0].category_tag = "BEST_OVERALL"
             ranked_routes[0].is_recommended = True
 
-        comp_time = (datetime.now() - start_time).total_seconds() * 1000.0
+        comp_time = (datetime.now(timezone.utc) - start_time).total_seconds() * 1000.0
 
-        return SearchResponse(
+        response = SearchResponse(
             query=req,
             direct_cab_benchmark=direct_cab_benchmark,
             routes=ranked_routes,
             total_options_analyzed=len(generated_routes),
             computation_time_ms=round(comp_time, 1)
         )
+        while len(self._route_result_cache) >= 128:
+            oldest_key = min(
+                self._route_result_cache,
+                key=lambda key: self._route_result_cache[key][0],
+            )
+            self._route_result_cache.pop(oldest_key, None)
+        self._route_result_cache[cache_key] = (datetime.now(timezone.utc), response)
+        return response
 
     def _score_routes(self, routes: List[RouteOption], priority: RoutePriority) -> List[RouteOption]:
         if not routes:

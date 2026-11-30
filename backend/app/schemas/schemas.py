@@ -1,4 +1,5 @@
 from typing import List, Optional, Dict, Any
+from datetime import datetime
 from pydantic import BaseModel, Field
 from enum import Enum
 
@@ -63,6 +64,13 @@ class FareEstimate(BaseModel):
     source: FareSource = FareSource.ML_PREDICTED
     data_freshness_desc: str = "Updated within 15 mins"
     details: Dict[str, Any] = {}
+    # Optional provenance marker; omitted by older producers/consumers.
+    is_official_tariff: Optional[bool] = None
+    classification: Optional[str] = None
+    verification_status: Optional[str] = None
+    verification_method: Optional[str] = None
+    quote_captured_at: Optional[datetime] = None
+    quote_expires_at: Optional[datetime] = None
 
 class RouteLeg(BaseModel):
     """
@@ -88,6 +96,7 @@ class RouteLeg(BaseModel):
     instructions: str = ""
     line_color: Optional[str] = None
     fare_estimate: Optional[FareEstimate] = None
+    geometry_source: Optional[str] = None
 
     # Properties to bridge legacy segment field names
     @property
@@ -149,6 +158,12 @@ class RouteOption(BaseModel):
     score: float
     is_recommended: bool = False
     warning: Optional[str] = None
+    # Backward-compatible route-level estimate; not a verified transit wait.
+    estimated_transfer_time_seconds: float = 0.0
+    # Additive breakdown of the route-level estimate. Metro's internal duration
+    # is already included in the corresponding metro leg duration.
+    estimated_external_transfer_time_seconds: float = 0.0
+    estimated_internal_interchange_time_seconds: float = 0.0
     
     # Legs / segments
     legs: List[RouteLeg]
@@ -193,7 +208,7 @@ class SearchResponse(BaseModel):
     routes: List[RouteOption]
     total_options_analyzed: int
     computation_time_ms: float
-    disclaimer: str = "Prices, distances, and travel times are computed using ground-truth transit rules, calibrated ML models, and verified geometry."
+    disclaimer: str = "Provider fares may be estimates rather than live quotes; distances and travel times may also be estimated when routing data is unavailable."
 
 class UserPreferenceUpdate(BaseModel):
     max_walking_meters: Optional[int] = 1200

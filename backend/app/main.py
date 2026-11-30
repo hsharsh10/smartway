@@ -1,8 +1,19 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
-from backend.app.db.database import engine, Base, SessionLocal
+from backend.app.config import settings as _provider_settings  # Load backend environment before DB initialization.
+from backend.app.db.database import engine, Base, SessionLocal, VALIDATION_ONLY
+from backend.app.db.migrations import migrate_database, validate_database_schema
 from backend.app.seed_data.seed import seed_database
+
+# The ML service is initialized during import, so the schema must exist before
+# importing modules that may query it. The lifespan call below remains as an
+# idempotent startup guard.
+if VALIDATION_ONLY:
+    validate_database_schema(engine)
+else:
+    migrate_database(engine)
+
 from backend.app.services.transit_service import transit_service
 from backend.app.services.ml_service import ml_service
 from backend.app.api.routes import router as routes_router
@@ -14,7 +25,11 @@ from backend.app.api.location import router as location_router
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup: Ensure DB schema & seed data exists
-    seed_database()
+    if VALIDATION_ONLY:
+        validate_database_schema(engine)
+    else:
+        migrate_database(engine)
+        seed_database()
     db = SessionLocal()
     try:
         transit_service.build_network_graph(db)
@@ -55,7 +70,7 @@ def root():
         "city_pilot": "Delhi NCR",
         "version": "1.0.0",
         "docs_url": "/docs",
-        "supported_modes": ["DMRC Metro", "DTC Bus", "Uber", "Ola", "Rapido", "Metered Auto", "Walking"],
+        "supported_modes": ["DMRC Metro", "DTC Bus", "Uber", "Ola", "Rapido", "Walking"],
         "recommendation_tiers": ["Fastest", "Cheapest", "Comfortable", "Best Overall", "Least Walking", "Least Transfers", "Eco-Friendly"]
     }
 

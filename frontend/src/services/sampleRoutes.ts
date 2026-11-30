@@ -416,7 +416,6 @@ export const generateSampleRoutes = (query: SearchRequest): SearchResponse => {
     routes,
     total_options_analyzed: 14,
     computation_time_ms: 18,
-    disclaimer:
-      "This version uses a sample transit network and baseline fare estimates. No live Ola, Uber or Rapido quotes are connected yet, so prices are estimates rather than guaranteed fares.",
+    disclaimer: "Offline demo — illustrative estimates. Demo fares are not live provider quotes.",
   };
 };
