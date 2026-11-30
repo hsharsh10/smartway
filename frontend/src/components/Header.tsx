@@ -7,6 +7,7 @@ import {
   Wifi,
   WifiOff,
   MapPin,
+  Bus,
 } from "lucide-react";
 import { useMobilityStore } from "../store/mobilityStore";
 
@@ -17,6 +18,7 @@ export const Header: React.FC = () => {
     clearSearch,
     setShowPreferencesModal,
     setShowMetricsModal,
+    openBusRouteExplorer,
     liveData,
   } = useMobilityStore();
 
@@ -94,6 +96,16 @@ export const Header: React.FC = () => {
               Clear
             </button>
           </div>
+
+          {/* Bus Route Explorer (BusPe / One Delhi) */}
+          <button
+            onClick={() => openBusRouteExplorer()}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-50 text-rose-700 hover:bg-rose-100 border border-rose-200 text-xs font-semibold transition cursor-pointer"
+            title="Explore Delhi DTC/Cluster Bus Routes & Live GPS (BusPe)"
+          >
+            <Bus className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Bus Routes</span>
+          </button>
 
           {/* Cards vs Map Toggle */}
           <div className="flex items-center p-0.5 bg-slate-100 rounded-xl border border-slate-200 text-xs">

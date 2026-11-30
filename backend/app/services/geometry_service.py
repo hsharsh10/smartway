@@ -131,6 +131,7 @@ def _call_ola_directions(
         "AUTO": "auto",
         "BIKE": "bike",
         "WALK": "walking",
+        "BUS": "driving",
     }.get(mode)
     if not ola_maps_adapter.is_configured or ola_mode is None:
         return None
@@ -415,3 +416,53 @@ def get_geometry_source(origin_lat: float, origin_lon: float,
     if resolve_if_missing and cache_key not in _GEOMETRY_SOURCE_CACHE:
         get_leg_route_geometry(origin_lat, origin_lon, dest_lat, dest_lon, mode)
     return _GEOMETRY_SOURCE_CACHE.get(cache_key, "UNKNOWN")
+
+
+def get_bus_corridor_polyline(stops: List[Dict[str, Any]]) -> Tuple[float, float, List[List[float]]]:
+    """
+    Build a continuous road-following polyline through all ordered bus stops.
+    Uses a single multi-waypoint OSRM route request first so the bus corridor does
+    not make unnecessary turnaround loops at intermediate dual-carriageway stops,
+    falling back to per-hop routing if OSRM is unavailable.
+    """
+    if len(stops) < 2:
+        return (0.0, 0.0, [[s["latitude"], s["longitude"]] for s in stops])
+
+    global _OSRM_FAIL_COUNT
+    if _OSRM_FAIL_COUNT < 2 and len(stops) <= 25:
+        coords_param = ";".join(f"{s['longitude']},{s['latitude']}" for s in stops)
+        base_url = settings.osrm_base_url or "https://router.project-osrm.org"
+        url = f"{base_url}/route/v1/driving/{coords_param}?overview=full&geometries=geojson"
+        req = urllib.request.Request(url, headers={"User-Agent": "GatiMargRoutingEngine/2.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=2.5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                if data.get("code") == "Ok" and data.get("routes"):
+                    r = data["routes"][0]
+                    dist_m = float(r.get("distance", 0))
+                    dur_s = float(r.get("duration", 0))
+                    geom = r.get("geometry", {}).get("coordinates", [])
+                    decoded = [[round(c[1], 6), round(c[0], 6)] for c in geom]
+                    if len(decoded) >= 2 and dist_m > 0 and dur_s > 0:
+                        return (dist_m, dur_s, decoded)
+        except Exception:
+            _OSRM_FAIL_COUNT += 1
+
+    polyline_coords: List[List[float]] = []
+    total_dist_m = 0.0
+    total_dur_s = 0.0
+    for a, b in zip(stops, stops[1:]):
+        dist_m, dur_s, _, coords = get_leg_route_geometry(
+            a["latitude"], a["longitude"], b["latitude"], b["longitude"], "BUS"
+        )
+        total_dist_m += dist_m
+        total_dur_s += dur_s
+        if coords:
+            if polyline_coords and coords[0] == polyline_coords[-1]:
+                polyline_coords.extend(coords[1:])
+            else:
+                polyline_coords.extend(coords)
+
+    if not polyline_coords:
+        polyline_coords = [[s["latitude"], s["longitude"]] for s in stops]
+    return (total_dist_m, total_dur_s, polyline_coords)

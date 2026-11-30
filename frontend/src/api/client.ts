@@ -1,9 +1,17 @@
 import axios from "axios";
-import { SearchRequest, SearchResponse, PopularCorridor, MLModelMetrics } from "../types";
+import {
+  SearchRequest,
+  SearchResponse,
+  PopularCorridor,
+  MLModelMetrics,
+  LiveBusVehicle,
+  BusRouteSummary,
+  BusRouteDetail,
+} from "../types";
 
 const api = axios.create({
   baseURL: import.meta.env.VITE_API_BASE_URL || "/api/v1",
-  timeout: 15000,
+  timeout: 30000,
   headers: {
     "Content-Type": "application/json",
   },
@@ -31,5 +39,39 @@ export const getUserPreferences = async () => {
 
 export const updateUserPreferences = async (prefs: any) => {
   const response = await api.post("/preferences", prefs);
+  return response.data;
+};
+
+export const getLiveBuses = async (
+  lat: number = 28.6328,
+  lon: number = 77.2197,
+  radiusKm: number = 4.0,
+  limit: number = 25
+): Promise<LiveBusVehicle[]> => {
+  const response = await api.get<LiveBusVehicle[]>("/transit/live-buses", {
+    params: { lat, lon, radius_km: radiusKm, limit },
+  });
+  return response.data;
+};
+
+export const getBusRoutes = async (
+  query?: string,
+  signal?: AbortSignal
+): Promise<BusRouteSummary[]> => {
+  const response = await api.get<BusRouteSummary[]>("/transit/bus-routes", {
+    params: query ? { q: query } : undefined,
+    signal,
+  });
+  return response.data;
+};
+
+export const getBusRouteDetail = async (
+  routeNumber: string,
+  signal?: AbortSignal
+): Promise<BusRouteDetail> => {
+  const response = await api.get<BusRouteDetail>(
+    `/transit/bus-routes/${encodeURIComponent(routeNumber)}`,
+    { signal }
+  );
   return response.data;
 };

@@ -2,6 +2,7 @@ import os
 import time
 import math
 import logging
+import threading
 import urllib.request
 from typing import List, Dict, Any, Optional
 
@@ -26,6 +27,7 @@ _LAST_FETCH_TIMESTAMP: float = 0.0
 _LAST_FAIL_TIMESTAMP: float = 0.0
 _CACHE_TTL_SECONDS: float = 45.0  # Freshness window for real-time bus positions
 _FAIL_BACKOFF_SECONDS: float = 30.0
+_FETCH_LOCK = threading.Lock()
 
 
 def _haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -38,6 +40,16 @@ def _haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> flo
          math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2.0) ** 2)
     c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
     return R * c
+
+
+def _classify_operator(vehicle_id: str) -> str:
+    """Classify Delhi bus operator/fleet type from registration prefix (BusPe/One Delhi style)."""
+    vid = (vehicle_id or "").upper()
+    if vid.startswith("DL51EV"):
+        return "DTC_EV"
+    if vid.startswith("DL51GD"):
+        return "CLUSTER"
+    return "DTC"
 
 
 class OTDBusService:
@@ -67,69 +79,81 @@ class OTDBusService:
         if not force_refresh and _LAST_FAIL_TIMESTAMP and (now - _LAST_FAIL_TIMESTAMP < _FAIL_BACKOFF_SECONDS):
             return _LIVE_BUSES_CACHE
 
-        try:
-            from google.transit import gtfs_realtime_pb2
-            feed = gtfs_realtime_pb2.FeedMessage()
+        with _FETCH_LOCK:
+            now = time.time()
+            if not force_refresh and _LIVE_BUSES_CACHE and (now - _LAST_FETCH_TIMESTAMP < _CACHE_TTL_SECONDS):
+                return _LIVE_BUSES_CACHE
+            if not force_refresh and _LAST_FAIL_TIMESTAMP and (now - _LAST_FAIL_TIMESTAMP < _FAIL_BACKOFF_SECONDS):
+                return _LIVE_BUSES_CACHE
 
-            req = urllib.request.Request(
-                self.url,
-                headers={"User-Agent": "GatiMargDelhiTransitClient/2.0"}
-            )
-            with urllib.request.urlopen(req, timeout=max(4.0, settings.provider_timeout_seconds)) as response:
-                content = response.read()
+            try:
+                from google.transit import gtfs_realtime_pb2
+                feed = gtfs_realtime_pb2.FeedMessage()
 
-            feed.ParseFromString(content)
+                req = urllib.request.Request(
+                    self.url,
+                    headers={"User-Agent": "GatiMargDelhiTransitClient/2.0"}
+                )
+                with urllib.request.urlopen(req, timeout=max(12.0, settings.provider_timeout_seconds)) as response:
+                    content = response.read()
 
-            vehicles = []
-            for entity in feed.entity:
-                if entity.HasField("vehicle"):
-                    v = entity.vehicle
-                    pos = v.position
-                    trip = v.trip
+                feed.ParseFromString(content)
 
-                    v_id = v.vehicle.id if v.HasField("vehicle") and v.vehicle.id else entity.id
-                    route_id = trip.route_id if trip.HasField("route_id") else ""
-                    trip_id = trip.trip_id if trip.HasField("trip_id") else ""
+                vehicles = []
+                for entity in feed.entity:
+                    if entity.HasField("vehicle"):
+                        v = entity.vehicle
+                        pos = v.position
+                        trip = v.trip
 
-                    speed_mps = pos.speed if pos.HasField("speed") else 0.0
-                    speed_kmh = round(speed_mps * 3.6, 1)
+                        v_id = v.vehicle.id if v.HasField("vehicle") and v.vehicle.id else entity.id
+                        route_id = trip.route_id if trip.HasField("route_id") and trip.route_id else ""
+                        trip_id = trip.trip_id if trip.HasField("trip_id") and trip.trip_id else ""
 
-                    vehicles.append({
-                        "vehicle_id": v_id,
-                        "route_id": route_id,
-                        "trip_id": trip_id,
-                        "latitude": round(pos.latitude, 6),
-                        "longitude": round(pos.longitude, 6),
-                        "speed_kmh": speed_kmh,
-                        "timestamp": v.timestamp if v.HasField("timestamp") else int(now),
-                    })
+                        speed_mps = pos.speed if pos.HasField("speed") else 0.0
+                        speed_kmh = round(speed_mps * 3.6, 1)
+                        ts = int(v.timestamp) if v.HasField("timestamp") else int(now)
 
-            _LIVE_BUSES_CACHE = vehicles
-            _LAST_FETCH_TIMESTAMP = now
-            logger.info(f"Successfully fetched {len(vehicles)} live DTC/Cluster bus positions from Delhi OTD.")
-            return vehicles
+                        vehicles.append({
+                            "vehicle_id": v_id,
+                            "route_id": route_id,
+                            "trip_id": trip_id,
+                            "operator_type": _classify_operator(v_id),
+                            "latitude": round(pos.latitude, 6),
+                            "longitude": round(pos.longitude, 6),
+                            "speed_kmh": speed_kmh,
+                            "timestamp": ts,
+                            "age_seconds": max(0, int(now) - ts),
+                        })
 
-        except Exception as e:
-            _LAST_FAIL_TIMESTAMP = now
-            logger.warning(f"Failed to fetch live bus positions from OTD Delhi: {e}")
-            # If fetch fails, return existing cache rather than failing
-            return _LIVE_BUSES_CACHE
+                _LIVE_BUSES_CACHE = vehicles
+                _LAST_FETCH_TIMESTAMP = now
+                logger.info(f"Successfully fetched {len(vehicles)} live DTC/Cluster bus positions from Delhi OTD.")
+                return vehicles
+
+            except Exception as e:
+                _LAST_FAIL_TIMESTAMP = now
+                logger.warning(f"Failed to fetch live bus positions from OTD Delhi: {e}")
+                # If fetch fails, return existing cache rather than failing
+                return _LIVE_BUSES_CACHE
 
     def get_live_buses_near(
         self,
         lat: float,
         lon: float,
         radius_km: float = 3.5,
-        limit: int = 10
+        limit: int = 10,
+        max_age_seconds: Optional[int] = 180,
     ) -> List[Dict[str, Any]]:
         """
         Finds all active live DTC/Cluster buses within radius_km of a given coordinate.
-        Returns buses sorted by proximity, with distance in meters and arrival ETA in minutes.
+        Drops stale feeds older than max_age_seconds when specified (BusPe-style staleness guard).
         """
         all_buses = self.fetch_live_bus_positions()
         if not all_buses:
             return []
 
+        now = time.time()
         radius_m = radius_km * 1000.0
         nearby = []
 
@@ -137,6 +161,9 @@ class OTDBusService:
             b_lat = b.get("latitude")
             b_lon = b.get("longitude")
             if b_lat is None or b_lon is None:
+                continue
+            age = max(0, int(now) - int(b.get("timestamp", now)))
+            if max_age_seconds is not None and age > max_age_seconds:
                 continue
 
             dist_m = _haversine_meters(lat, lon, b_lat, b_lon)
@@ -148,6 +175,8 @@ class OTDBusService:
                 eta_min = max(1, round(dist_m / meters_per_min))
                 nearby.append({
                     **b,
+                    "age_seconds": age,
+                    "operator_type": b.get("operator_type") or _classify_operator(b.get("vehicle_id", "")),
                     "distance_meters": round(dist_m),
                     "eta_minutes": eta_min,
                     "effective_speed_kmh": round(eff_speed_kmh, 1)
@@ -155,6 +184,62 @@ class OTDBusService:
 
         nearby.sort(key=lambda x: x["distance_meters"])
         return nearby[:limit]
+
+    def get_live_buses_along_stops(
+        self,
+        stops: List[Dict[str, Any]],
+        radius_km: float = 1.2,
+        limit: int = 12,
+        max_age_seconds: Optional[int] = 180,
+    ) -> List[Dict[str, Any]]:
+        """Return fresh live buses currently near any stop along a bus route corridor."""
+        all_buses = self.fetch_live_bus_positions()
+        if not all_buses or not stops:
+            return []
+
+        now = time.time()
+        radius_m = radius_km * 1000.0
+        matched = []
+        seen_ids = set()
+
+        for b in all_buses:
+            v_id = b.get("vehicle_id")
+            if not v_id or v_id in seen_ids:
+                continue
+            b_lat = b.get("latitude")
+            b_lon = b.get("longitude")
+            if b_lat is None or b_lon is None:
+                continue
+            age = max(0, int(now) - int(b.get("timestamp", now)))
+            if max_age_seconds is not None and age > max_age_seconds:
+                continue
+
+            best_stop = None
+            best_dist = float("inf")
+            for idx, s in enumerate(stops):
+                d = _haversine_meters(s["latitude"], s["longitude"], b_lat, b_lon)
+                if d < best_dist:
+                    best_dist = d
+                    best_stop = (idx, s["name"])
+
+            if best_stop is not None and best_dist <= radius_m:
+                seen_ids.add(v_id)
+                raw_speed = b.get("speed_kmh") or 0.0
+                eff_speed_kmh = min(35.0, max(10.0, raw_speed)) if raw_speed >= 5.0 else 18.0
+                eta_min = max(1, round(best_dist / ((eff_speed_kmh * 1000.0) / 60.0)))
+                matched.append({
+                    **b,
+                    "age_seconds": age,
+                    "operator_type": b.get("operator_type") or _classify_operator(v_id),
+                    "nearest_stop_index": best_stop[0],
+                    "nearest_stop_name": best_stop[1],
+                    "distance_meters": round(best_dist),
+                    "eta_minutes": eta_min,
+                    "effective_speed_kmh": round(eff_speed_kmh, 1),
+                })
+
+        matched.sort(key=lambda x: (x["nearest_stop_index"], x["distance_meters"]))
+        return matched[:limit]
 
     def get_corridor_bus_speed_kmh(
         self,

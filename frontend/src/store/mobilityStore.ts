@@ -6,6 +6,7 @@ import {
   RoutePriority,
   TravelModeFilter,
   StandardizedLocation,
+  BusRouteDetail,
 } from "../types";
 import { searchRoutes } from "../api/client";
 import { generateSampleRoutes } from "../services/sampleRoutes";
@@ -49,6 +50,9 @@ interface MobilityState {
   error: string | null;
   showPreferencesModal: boolean;
   showMetricsModal: boolean;
+  showBusExplorerModal: boolean;
+  busExplorerQuery: string;
+  selectedBusRouteDetail: BusRouteDetail | null;
   activePriorityTab: RoutePriority;
   activeView: "cards" | "map";
   hasSearched: boolean;
@@ -74,6 +78,9 @@ interface MobilityState {
   setSelectedRoute: (route: RouteOption | null) => void;
   setShowPreferencesModal: (show: boolean) => void;
   setShowMetricsModal: (show: boolean) => void;
+  openBusRouteExplorer: (routeNumber?: string) => void;
+  setShowBusExplorerModal: (show: boolean) => void;
+  setSelectedBusRouteDetail: (detail: BusRouteDetail | null) => void;
   setActivePriorityTab: (priority: RoutePriority) => void;
   setActiveView: (view: "cards" | "map") => void;
   setModePreference: (mode: TravelModeFilter) => void;
@@ -123,6 +130,9 @@ export const useMobilityStore = create<MobilityState>((set, get) => ({
   error: null,
   showPreferencesModal: false,
   showMetricsModal: false,
+  showBusExplorerModal: false,
+  busExplorerQuery: "",
+  selectedBusRouteDetail: null,
   activePriorityTab: "best_overall",
   activeView: "cards",
   hasSearched: false,
@@ -207,9 +217,13 @@ export const useMobilityStore = create<MobilityState>((set, get) => ({
   openLocationPicker: (target) => set({ isPickerOpen: true, pickerTarget: target }),
   closeLocationPicker: () => set({ isPickerOpen: false }),
 
-  setSelectedRoute: (route) => set({ selectedRoute: route }),
+  setSelectedRoute: (route) => set({ selectedRoute: route, selectedBusRouteDetail: null }),
   setShowPreferencesModal: (show) => set({ showPreferencesModal: show }),
   setShowMetricsModal: (show) => set({ showMetricsModal: show }),
+  openBusRouteExplorer: (routeNumber) =>
+    set({ showBusExplorerModal: true, busExplorerQuery: routeNumber || "" }),
+  setShowBusExplorerModal: (show) => set({ showBusExplorerModal: show }),
+  setSelectedBusRouteDetail: (detail) => set({ selectedBusRouteDetail: detail }),
   setActiveView: (view) => set({ activeView: view }),
   setLocationError: (err) => set({ locationError: err }),
 

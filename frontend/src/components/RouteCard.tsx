@@ -15,8 +15,10 @@ import {
   Info,
   AlertTriangle,
   Activity,
+  Bus,
 } from "lucide-react";
 import { RouteOption, RouteLeg, ModeType } from "../types";
+import { useMobilityStore } from "../store/mobilityStore";
 import { confidenceLabel, fareLabel, hasFareBand, isEstimatedFare } from "../utils/pricingTransparency";
 
 interface Props {
@@ -35,6 +37,7 @@ export const RouteCard: React.FC<Props> = React.memo(({
   departureTime = "12:39",
 }) => {
   const [isBreakdownOpen, setIsBreakdownOpen] = useState(false);
+  const openBusRouteExplorer = useMobilityStore((s) => s.openBusRouteExplorer);
 
   // Helper for mode icons
   const getModeIcon = (mode: ModeType) => {
@@ -155,7 +158,9 @@ export const RouteCard: React.FC<Props> = React.memo(({
   const sourceLabel = fareLabel(route.fare_estimate);
   const sourceDesc = route.fare_estimate?.data_freshness_desc || "Provenance not available";
   const estimatedComparison = isEstimatedFare(route.fare_estimate);
+  const isFreeWalkRoute = legs.length > 0 && legs.every((leg) => leg.mode === "WALK");
   const hasKnownFare =
+    isFreeWalkRoute ||
     legs.some((leg) =>
       leg.mode !== "WALK" && (leg.fare ?? leg.fare_inr ?? 0) > 0
     ) || (route.total_estimated_fare ?? route.total_fare_inr ?? 0) > 0;
@@ -230,8 +235,8 @@ export const RouteCard: React.FC<Props> = React.memo(({
           <span className="text-[10px] sm:text-[11px] font-bold text-slate-400 uppercase tracking-wider block">
             EST. FARE
           </span>
-          <span className="text-2xl sm:text-3xl font-extrabold text-slate-900 tracking-tight leading-none mt-1 block">
-            {hasKnownFare ? `₹${totalFare}` : "Unavailable"}
+          <span className={`text-2xl sm:text-3xl font-extrabold tracking-tight leading-none mt-1 block ${isFreeWalkRoute ? "text-emerald-600" : "text-slate-900"}`}>
+            {isFreeWalkRoute ? "₹0" : hasKnownFare ? `₹${totalFare}` : "Unavailable"}
           </span>
           {hasFareBand(route.fare_estimate) && (
             <span className="text-[10px] text-slate-500 block mt-1">
@@ -537,27 +542,64 @@ export const RouteCard: React.FC<Props> = React.memo(({
                           {leg.vehicle_or_transit_details.duration_status && (
                             <div>Travel estimate: {leg.vehicle_or_transit_details.duration_status}</div>
                           )}
-                          {leg.vehicle_or_transit_details.bus_route && (
-                            <div className="flex items-center gap-1.5 pt-0.5 flex-wrap">
-                              <span
-                                className="w-2.5 h-2.5 rounded-full inline-block shrink-0"
-                                style={{ backgroundColor: color }}
-                              />
-                              <span className="font-semibold text-slate-800">
-                                Bus No. {leg.vehicle_or_transit_details.bus_no || leg.vehicle_or_transit_details.bus_route.replace(/^Route\s*/i, "")}
-                              </span>
-                              {leg.vehicle_or_transit_details.boarding_stop && (
-                                <span className="text-slate-600">
-                                  · Boarding: {leg.vehicle_or_transit_details.boarding_stop} → {leg.vehicle_or_transit_details.destination_stop}
-                                </span>
-                              )}
-                              {leg.vehicle_or_transit_details.interchange_terminal && (
-                                <span className="text-slate-500 text-[10px]">
-                                  (Towards {leg.vehicle_or_transit_details.interchange_terminal.split("/")[0].trim()})
-                                </span>
-                              )}
-                            </div>
-                          )}
+                          {leg.vehicle_or_transit_details.bus_route && (() => {
+                            const rawBusNo =
+                              leg.vehicle_or_transit_details.bus_no ||
+                              String(leg.vehicle_or_transit_details.bus_route).replace(/^Route\s*/i, "").split(",")[0].trim();
+                            return (
+                              <div className="space-y-1 pt-0.5">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span
+                                    className="w-2.5 h-2.5 rounded-full inline-block shrink-0"
+                                    style={{ backgroundColor: color }}
+                                  />
+                                  <span className="font-semibold text-slate-800">
+                                    Bus No. {rawBusNo}
+                                  </span>
+                                  {leg.vehicle_or_transit_details.boarding_stop && (
+                                    <span className="text-slate-600">
+                                      · Boarding: {leg.vehicle_or_transit_details.boarding_stop} → {leg.vehicle_or_transit_details.destination_stop}
+                                    </span>
+                                  )}
+                                  {leg.vehicle_or_transit_details.interchange_terminal && (
+                                    <span className="text-slate-500 text-[10px]">
+                                      (Towards {leg.vehicle_or_transit_details.interchange_terminal.split("/")[0].trim()})
+                                    </span>
+                                  )}
+                                </div>
+                                {leg.vehicle_or_transit_details.intermediate_stops?.length > 0 && (
+                                  <div className="text-[11px] text-slate-600">
+                                    Stops: {leg.vehicle_or_transit_details.intermediate_stops.join(" → ")}
+                                  </div>
+                                )}
+                                <div className="flex items-center gap-2 flex-wrap pt-0.5">
+                                  {leg.vehicle_or_transit_details.live_tracking && (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-semibold">
+                                      🟢 Live {leg.vehicle_or_transit_details.bus_registration}
+                                      {leg.vehicle_or_transit_details.live_eta_min ? ` · ~${leg.vehicle_or_transit_details.live_eta_min}m` : ""}
+                                    </span>
+                                  )}
+                                  {typeof leg.vehicle_or_transit_details.one_delhi_qr_fare === "number" &&
+                                    leg.vehicle_or_transit_details.one_delhi_qr_fare > 0 && (
+                                      <span className="text-[10px] font-medium text-teal-700 bg-teal-50 px-2 py-0.5 rounded-full border border-teal-200/80">
+                                        One Delhi QR: ₹{leg.vehicle_or_transit_details.one_delhi_qr_fare} (10% off)
+                                      </span>
+                                    )}
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openBusRouteExplorer(rawBusNo);
+                                    }}
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[10px] font-semibold transition cursor-pointer"
+                                  >
+                                    <Bus className="w-3 h-3" />
+                                    <span>View Bus Route &amp; Stops (BusPe)</span>
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })()}
                         </div>
                       )}
 

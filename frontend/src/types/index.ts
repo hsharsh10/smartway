@@ -158,3 +158,63 @@ export interface MLModelMetrics {
   e90: number;
   samples: number;
 }
+
+export interface LiveBusVehicle {
+  vehicle_id: string;
+  route_id: string;
+  trip_id: string;
+  operator_type?: "DTC" | "DTC_EV" | "CLUSTER";
+  latitude: number;
+  longitude: number;
+  speed_kmh: number;
+  timestamp: number;
+  age_seconds?: number;
+  distance_meters: number;
+  eta_minutes: number;
+  effective_speed_kmh: number;
+  nearest_stop_index?: number;
+  nearest_stop_name?: string;
+}
+
+export interface BusRouteSummary {
+  route_number: string;
+  name: string;
+  operator: string;
+  service_type: string;
+  frequency_min: string;
+  stop_count: number;
+  origin: string;
+  destination: string;
+  bus_connections?: number;
+  metro_connections: number;
+  stops_preview: string[];
+}
+
+export interface BusRouteStop {
+  sequence: number;
+  name: string;
+  latitude: number;
+  longitude: number;
+  bus_interchanges?: string[];
+  metro_interchange: string | null;
+  is_terminal: boolean;
+}
+
+export interface BusRouteDetail {
+  route_number: string;
+  name: string;
+  operator: string;
+  service_type: string;
+  frequency_min: string;
+  total_distance_km: number;
+  estimated_end_to_end_min: number;
+  fares: {
+    non_ac_slabs: string;
+    ac_slabs: string;
+    one_delhi_qr: string;
+    pink_pass: string;
+  };
+  stops: BusRouteStop[];
+  polyline_coordinates: [number, number][];
+  live_buses: LiveBusVehicle[];
+}

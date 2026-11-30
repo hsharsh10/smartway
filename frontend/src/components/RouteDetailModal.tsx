@@ -9,8 +9,10 @@ import {
   Train,
   Car,
   Bike,
+  Bus,
 } from "lucide-react";
 import { RouteOption, RouteSegment, ModeType } from "../types";
+import { useMobilityStore } from "../store/mobilityStore";
 import { confidenceLabel, fareLabel, geometryLabel, hasFareBand, isEstimatedFare } from "../utils/pricingTransparency";
 
 interface Props {
@@ -19,6 +21,7 @@ interface Props {
 }
 
 export const RouteDetailModal: React.FC<Props> = ({ route, onClose }) => {
+  const openBusRouteExplorer = useMobilityStore((s) => s.openBusRouteExplorer);
   if (!route) return null;
 
   const getModeIcon = (mode: ModeType) => {
@@ -154,6 +157,43 @@ export const RouteDetailModal: React.FC<Props> = ({ route, onClose }) => {
                       <p className="text-xs text-slate-600 m-0">
                         {seg.instructions || `${seg.start_location?.name || seg.from_name} → ${seg.end_location?.name || seg.to_name}`}
                       </p>
+
+                      {seg.vehicle_or_transit_details?.line_segments && (
+                        <div className="text-[11px] text-slate-600 space-y-0.5 pt-0.5">
+                          {seg.vehicle_or_transit_details.line_segments.map((ls: any, i: number) => (
+                            <div key={i}>
+                              <span className="font-semibold text-blue-700">{ls.line} Line:</span>{" "}
+                              {ls.stations?.join(" → ") || `${ls.from} → ${ls.to}`}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {seg.mode === "BUS" && seg.vehicle_or_transit_details?.bus_route && (() => {
+                        const rawBusNo =
+                          seg.vehicle_or_transit_details.bus_no ||
+                          String(seg.vehicle_or_transit_details.bus_route).replace(/^Route\s*/i, "").split(",")[0].trim();
+                        return (
+                          <div className="pt-1 space-y-1 text-[11px]">
+                            {seg.vehicle_or_transit_details.intermediate_stops?.length > 0 && (
+                              <div className="text-slate-600">
+                                Intermediate stops: {seg.vehicle_or_transit_details.intermediate_stops.join(" → ")}
+                              </div>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onClose();
+                                openBusRouteExplorer(rawBusNo);
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[11px] font-semibold transition cursor-pointer"
+                            >
+                              <Bus className="w-3 h-3" />
+                              <span>Inspect Bus {rawBusNo} Stops &amp; Live GPS</span>
+                            </button>
+                          </div>
+                        );
+                      })()}
 
                       <div className="flex items-center gap-3 text-[11px] text-slate-400 pt-1 flex-wrap">
                         {seg.mode !== "WALK" && seg.fare_estimate && (

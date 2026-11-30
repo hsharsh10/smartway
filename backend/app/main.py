@@ -1,6 +1,8 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
+import os
+import threading
 from backend.app.config import settings as _provider_settings  # Load backend environment before DB initialization.
 from backend.app.db.database import engine, Base, SessionLocal, VALIDATION_ONLY
 from backend.app.db.migrations import migrate_database, validate_database_schema
@@ -36,6 +38,14 @@ async def lifespan(app: FastAPI):
         print("Metro transit graph initialized successfully.")
     finally:
         db.close()
+    if not os.getenv("PYTEST_CURRENT_TEST"):
+        from backend.app.services.bus_route_catalog import _get_interchange_index
+        from backend.app.services.dtc_gtfs import load_shape_coords
+        threading.Thread(target=_get_interchange_index, daemon=True).start()
+        threading.Thread(target=lambda: load_shape_coords("_warmup"), daemon=True).start()
+        if _provider_settings.dtc_realtime_enabled:
+            from backend.app.services.otd_bus_service import otd_bus_service
+            threading.Thread(target=otd_bus_service.fetch_live_bus_positions, daemon=True).start()
     yield
     # Shutdown
     print("Shutting down Multimodal Mobility Engine.")

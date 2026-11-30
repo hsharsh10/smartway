@@ -8,7 +8,8 @@ if (typeof (maplibregl as any).setWorkerUrl === "function") {
 }
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
-import { RouteOption, RouteLeg, ModeType } from "../types";
+import { RouteOption, RouteLeg, LiveBusVehicle } from "../types";
+import { getLiveBuses } from "../api/client";
 import { locationService } from "../services/locationService";
 import { useMobilityStore } from "../store/mobilityStore";
 import {
@@ -17,8 +18,9 @@ import {
   Sun,
   Moon,
   Crosshair,
-  MapPin,
   Compass,
+  Bus,
+  X,
 } from "lucide-react";
 import {
   OLA_MAPS_KEY,
@@ -66,44 +68,72 @@ function createPinDOM(color: string, letter: string, title: string): HTMLElement
   const container = document.createElement("div");
   container.className = "custom-ola-pin";
   container.title = title;
-  container.style.position = "relative";
   container.style.width = "34px";
   container.style.height = "42px";
-  container.style.cursor = "grab";
-  container.style.display = "flex";
-  container.style.alignItems = "center";
-  container.style.justifyContent = "center";
+  container.style.cursor = "pointer";
 
   container.innerHTML = `
     <div style="
-      width: 30px;
-      height: 30px;
-      border-radius: 50%;
-      background: ${color};
-      border: 3px solid #ffffff;
-      box-shadow: 0 4px 12px rgba(0,0,0,0.35);
+      position: relative;
+      width: 34px;
+      height: 42px;
       display: flex;
-      align-items: center;
+      align-items: flex-start;
       justify-content: center;
-      color: #ffffff;
-      font-weight: 700;
-      font-size: 13px;
-      font-family: system-ui, sans-serif;
+      padding-top: 2px;
     ">
-      ${letter}
+      <div style="
+        width: 30px;
+        height: 30px;
+        border-radius: 50%;
+        background: ${color};
+        border: 3px solid #ffffff;
+        box-shadow: 0 4px 12px rgba(0,0,0,0.35);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: #ffffff;
+        font-weight: 700;
+        font-size: 13px;
+        font-family: system-ui, sans-serif;
+      ">
+        ${letter}
+      </div>
+      <div style="
+        position: absolute;
+        bottom: 2px;
+        left: 12px;
+        width: 0;
+        height: 0;
+        border-left: 5px solid transparent;
+        border-right: 5px solid transparent;
+        border-top: 8px solid ${color};
+      "></div>
     </div>
-    <div style="
-      position: absolute;
-      bottom: 2px;
-      left: 12px;
-      width: 0;
-      height: 0;
-      border-left: 5px solid transparent;
-      border-right: 5px solid transparent;
-      border-top: 8px solid ${color};
-    "></div>
   `;
   return container;
+}
+
+function createBusMarkerDOM(bus: LiveBusVehicle): HTMLElement {
+  const isCluster = bus.operator_type === "CLUSTER";
+  const bg = isCluster ? "#EA580C" : "#16A34A";
+  const el = document.createElement("div");
+  el.style.cssText = `
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: ${bg};
+    color: #ffffff;
+    font-size: 10px;
+    font-weight: 700;
+    font-family: system-ui, sans-serif;
+    border: 2px solid #ffffff;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+    cursor: pointer;
+    white-space: nowrap;
+  `;
+  el.textContent = `🚌 ${bus.vehicle_id.slice(-4)}`;
+  el.title = `${bus.vehicle_id} (${bus.speed_kmh} km/h)`;
+  return el;
 }
 
 export const MapView: React.FC<Props> = ({ selectedRoute }) => {
@@ -113,6 +143,8 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
     setPickupLocation,
     setDestLocation,
     currentGPSLocation,
+    selectedBusRouteDetail,
+    setSelectedBusRouteDetail,
   } = useMobilityStore();
 
   const mapContainerRef = useRef<HTMLDivElement>(null);
@@ -132,7 +164,10 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
   const [mapEngine, setMapEngine] = useState<MapEngine>("olamaps");
   const [mapTheme, setMapTheme] = useState<MapTheme>("roadmap");
   const [mapLoaded, setMapLoaded] = useState(false);
-  const [liveRouteInfo, setLiveRouteInfo] = useState<string | null>(null);
+  const [leafletReady, setLeafletReady] = useState(false);
+  const [showLiveBuses, setShowLiveBuses] = useState(false);
+  const [liveBuses, setLiveBuses] = useState<LiveBusVehicle[]>([]);
+  const [liveBusesLoading, setLiveBusesLoading] = useState(false);
 
   // Helper to extract legs
   const getLegs = (route: RouteOption | null): RouteLeg[] => {
@@ -179,6 +214,14 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
       const styleObj = await getOlaMapsStyleObject(mapTheme);
       if (!mapContainerRef.current || olaMapRef.current) return;
 
+      // If remote Ola Maps style failed (only minimal 1-layer background returned), fall back to OSM Leaflet
+      if (styleObj?.name === "Ola Maps" && (!styleObj.layers || styleObj.layers.length <= 1)) {
+        console.warn("Ola Maps style unavailable, switching to Leaflet OpenStreetMap fallback.");
+        setMapEngine("leaflet");
+        setMapLoaded(true);
+        return;
+      }
+
       const map = new maplibregl.Map({
         container: mapContainerRef.current,
         style: styleObj,
@@ -210,8 +253,21 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
         map.resize();
       });
 
+      let olaTileErrors = 0;
       map.on("error", (e: any) => {
-        console.warn("[Ola Maps Notice]", e?.error?.message || e);
+        const msg = e?.error?.message || "";
+        console.warn("[Ola Maps Notice]", msg || e);
+        olaTileErrors += 1;
+        const status = e?.error?.status;
+        if (
+          status === 401 ||
+          status === 403 ||
+          olaTileErrors >= 3
+        ) {
+          console.warn("Switching to Leaflet OpenStreetMap due to Ola Maps tile/style errors.");
+          setMapEngine("leaflet");
+          setMapLoaded(true);
+        }
       });
 
       // Safety timeout in case load event was missed
@@ -270,13 +326,18 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
 
   // ─── Initialize Leaflet Fallback ──────────────────────────────────────────
   const initLeafletMap = useCallback(() => {
-    if (!leafletContainerRef.current || leafletMapRef.current) return;
+    if (!leafletContainerRef.current) return;
+    if (leafletMapRef.current) {
+      setTimeout(() => leafletMapRef.current?.invalidateSize(), 80);
+      return;
+    }
 
     const lmap = L.map(leafletContainerRef.current, {
       center: [28.6139, 77.209],
       zoom: 12,
-      zoomControl: true,
+      zoomControl: false,
     });
+    L.control.zoom({ position: "topright" }).addTo(lmap);
 
     // OpenStreetMap clean fallback tiles (No API key watermark required)
     L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
@@ -287,6 +348,8 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
     const layerGroup = L.layerGroup().addTo(lmap);
     leafletMapRef.current = lmap;
     leafletLayersRef.current = layerGroup;
+    setLeafletReady(true);
+    setTimeout(() => lmap.invalidateSize(), 100);
   }, []);
 
   // ─── Render Ola Maps Multi-Segment Route ──────────────────────────────────
@@ -297,9 +360,12 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
     clearOlaOverlays();
     const legs = getLegs(selectedRoute);
     const bounds = new maplibregl.LngLatBounds();
+    const isInspectingBusRoute = Boolean(
+      selectedBusRouteDetail && selectedBusRouteDetail.polyline_coordinates.length >= 2
+    );
 
-    // 1. Draw each individual leg polyline
-    if (legs.length > 0) {
+    // 1. Draw each individual leg polyline (hidden while inspecting a full BusPe corridor)
+    if (!isInspectingBusRoute && legs.length > 0) {
       legs.forEach((leg, index) => {
         let coords: Array<[number, number]> = [];
 
@@ -438,9 +504,9 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
     const pLon = pickupLocation?.longitude ?? (legs[0]?.decoded_coordinates?.[0]?.[1] || legs[0]?.start_location?.longitude);
     const pAddress = pickupLocation?.formatted_address || pickupLocation?.name || legs[0]?.start_location?.name || "Pickup Location";
 
-    if (pLat !== undefined && pLon !== undefined && !isNaN(pLat) && !isNaN(pLon)) {
+    if (!isInspectingBusRoute && pLat !== undefined && pLon !== undefined && !isNaN(pLat) && !isNaN(pLon)) {
       const pinEl = createPinDOM("#10B981", "P", `Pickup: ${pAddress} (Drag to move)`);
-      const originMarker = new maplibregl.Marker({ element: pinEl, draggable: true })
+      const originMarker = new maplibregl.Marker({ element: pinEl, draggable: true, anchor: "bottom" })
         .setLngLat([pLon, pLat])
         .addTo(map);
 
@@ -479,9 +545,9 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
     const dLon = destLocation?.longitude ?? (lastPoint?.[1] as number | undefined);
     const dAddress = destLocation?.formatted_address || destLocation?.name || lastLeg?.end_location?.name || "Final Destination";
 
-    if (dLat !== undefined && dLon !== undefined && !isNaN(dLat) && !isNaN(dLon)) {
+    if (!isInspectingBusRoute && dLat !== undefined && dLon !== undefined && !isNaN(dLat) && !isNaN(dLon)) {
       const pinEl = createPinDOM("#EF4444", "D", `Destination: ${dAddress} (Drag to move)`);
-      const destMarker = new maplibregl.Marker({ element: pinEl, draggable: true })
+      const destMarker = new maplibregl.Marker({ element: pinEl, draggable: true, anchor: "bottom" })
         .setLngLat([dLon, dLat])
         .addTo(map);
 
@@ -530,7 +596,7 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
     }
 
     // 5. Transfer markers
-    if (legs.length > 1) {
+    if (!isInspectingBusRoute && legs.length > 1) {
       for (let i = 0; i < legs.length - 1; i++) {
         const cur = legs[i];
         const nxt = legs[i + 1];
@@ -541,7 +607,7 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
 
         if (xferPoint && xferPoint[0] && xferPoint[1]) {
           const xferEl = createPinDOM("#F59E0B", "⇄", `Transfer from ${cur.mode} to ${nxt.mode}`);
-          const xferMarker = new maplibregl.Marker({ element: xferEl })
+          const xferMarker = new maplibregl.Marker({ element: xferEl, anchor: "bottom" })
             .setLngLat([xferPoint[1], xferPoint[0]])
             .addTo(map);
 
@@ -551,15 +617,248 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
       }
     }
 
+    // 6. BusPe-style Bus Route Overlay (when inspecting a bus route)
+    if (selectedBusRouteDetail && selectedBusRouteDetail.polyline_coordinates.length >= 2) {
+      const busLineCoords = selectedBusRouteDetail.polyline_coordinates.map((c) => [c[1], c[0]] as [number, number]);
+      busLineCoords.forEach((c) => bounds.extend(c));
+      const busSourceId = "buspe-route-source";
+      const busLayerId = "buspe-route-line";
+      try {
+        map.addSource(busSourceId, {
+          type: "geojson",
+          data: {
+            type: "Feature",
+            geometry: { type: "LineString", coordinates: busLineCoords },
+            properties: {},
+          },
+        });
+        activeLegSourcesRef.current.push(busSourceId);
+        // Single red bus-route line — no white casing to avoid double-line artefact
+        map.addLayer({
+          id: busLayerId,
+          type: "line",
+          source: busSourceId,
+          layout: { "line-cap": "round", "line-join": "round" },
+          paint: { "line-color": "#DC2626", "line-width": 5 },
+        });
+        activeLegLayersRef.current.push(busLayerId);
+      } catch {}
+
+      selectedBusRouteDetail.stops.forEach((stop) => {
+        const stopPin = createPinDOM(
+          stop.is_terminal ? "#DC2626" : "#F43F5E",
+          String(stop.sequence),
+          `${stop.sequence}. ${stop.name}`
+        );
+        const m = new maplibregl.Marker({ element: stopPin, anchor: "bottom" })
+          .setLngLat([stop.longitude, stop.latitude])
+          .addTo(map);
+        m.getElement().addEventListener("click", (ev: MouseEvent) => {
+          ev.stopPropagation();
+          const busXferText =
+            stop.bus_interchanges && stop.bus_interchanges.length > 0
+              ? `<div style="margin-top:3px;color:#be123c;font-size:11px;font-weight:600;">🚌 Bus Interchange: ${stop.bus_interchanges.join(", ")}</div>`
+              : "";
+          const popup = new maplibregl.Popup({ offset: 28, closeButton: true })
+            .setLngLat([stop.longitude, stop.latitude])
+            .setHTML(`
+              <div style="font-family: system-ui, sans-serif; padding: 4px; font-size: 12px; max-width: 240px;">
+                <strong style="color: #be123c;">Stop ${stop.sequence}: ${stop.name}</strong>
+                ${busXferText}
+                ${stop.metro_interchange ? `<div style="margin-top:3px;color:#475569;font-size:10px;">🚇 Nearby Metro: ${stop.metro_interchange}</div>` : ""}
+              </div>
+            `)
+            .addTo(map);
+          olaPopupsRef.current.push(popup);
+        });
+        olaMarkersRef.current.push(m);
+        bounds.extend([stop.longitude, stop.latitude]);
+      });
+
+      selectedBusRouteDetail.live_buses.forEach((bus) => {
+        const el = createBusMarkerDOM(bus);
+        const m = new maplibregl.Marker({ element: el })
+          .setLngLat([bus.longitude, bus.latitude])
+          .addTo(map);
+        m.getElement().addEventListener("click", (ev: MouseEvent) => {
+          ev.stopPropagation();
+          const popup = new maplibregl.Popup({ offset: 14, closeButton: true })
+            .setLngLat([bus.longitude, bus.latitude])
+            .setHTML(`
+              <div style="font-family: system-ui, sans-serif; padding: 4px; font-size: 12px;">
+                <strong>🚌 ${bus.vehicle_id}</strong> (${bus.operator_type || "DTC"})<br/>
+                <span style="color:#475569;">Speed: ${bus.speed_kmh} km/h · ~${bus.eta_minutes} min to ${bus.nearest_stop_name || "stop"}</span>
+              </div>
+            `)
+            .addTo(map);
+          olaPopupsRef.current.push(popup);
+        });
+        olaMarkersRef.current.push(m);
+      });
+    }
+
+    // 7. Live Buses Radar Overlay (One Delhi / BusPe live vehicle feed)
+    if (showLiveBuses && liveBuses.length > 0) {
+      liveBuses.forEach((bus) => {
+        const el = createBusMarkerDOM(bus);
+        const m = new maplibregl.Marker({ element: el })
+          .setLngLat([bus.longitude, bus.latitude])
+          .addTo(map);
+        m.getElement().addEventListener("click", (ev: MouseEvent) => {
+          ev.stopPropagation();
+          const popup = new maplibregl.Popup({ offset: 14, closeButton: true })
+            .setLngLat([bus.longitude, bus.latitude])
+            .setHTML(`
+              <div style="font-family: system-ui, sans-serif; padding: 4px; font-size: 12px;">
+                <strong>🚌 ${bus.vehicle_id}</strong> (${bus.operator_type || "DTC"})<br/>
+                <span style="color:#475569;">Speed: ${bus.speed_kmh} km/h · ETA ${bus.eta_minutes}m · ${bus.distance_meters}m away</span>
+              </div>
+            `)
+            .addTo(map);
+          olaPopupsRef.current.push(popup);
+        });
+        olaMarkersRef.current.push(m);
+      });
+    }
+
     // Fit map viewport smoothly to whole journey
     if (!bounds.isEmpty()) {
       map.fitBounds(bounds, {
-        padding: { top: 60, bottom: 60, left: 60, right: 60 },
+        padding: { top: 64, bottom: 72, left: 60, right: 60 },
         maxZoom: 14,
         duration: 800,
       });
     }
-  }, [selectedRoute, pickupLocation, destLocation, currentGPSLocation, clearOlaOverlays, setPickupLocation, setDestLocation]);
+  }, [selectedRoute, selectedBusRouteDetail, showLiveBuses, liveBuses, pickupLocation, destLocation, currentGPSLocation, clearOlaOverlays, setPickupLocation, setDestLocation]);
+
+  // Fetch live OTD buses when Live Buses toggle is active
+  useEffect(() => {
+    if (!showLiveBuses) return;
+    let cancelled = false;
+    setLiveBusesLoading(true);
+    const lat = pickupLocation?.latitude ?? 28.6328;
+    const lon = pickupLocation?.longitude ?? 77.2197;
+    getLiveBuses(lat, lon, 4.5, 25)
+      .then((items) => {
+        if (!cancelled) {
+          setLiveBuses(items);
+          setLiveBusesLoading(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setLiveBusesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showLiveBuses, pickupLocation]);
+
+  // Render Leaflet fallback layers when active
+  useEffect(() => {
+    if (mapEngine !== "leaflet" || !leafletMapRef.current || !leafletLayersRef.current) return;
+    const lmap = leafletMapRef.current;
+    const group = leafletLayersRef.current;
+    group.clearLayers();
+    const latLngs: L.LatLngExpression[] = [];
+
+    const legs = getLegs(selectedRoute);
+    const isInspectingBusRoute = Boolean(
+      selectedBusRouteDetail && selectedBusRouteDetail.polyline_coordinates.length >= 2
+    );
+
+    if (!isInspectingBusRoute) {
+      legs.forEach((leg) => {
+        const coords = leg.decoded_coordinates || leg.path_coords || [];
+        if (coords.length >= 2) {
+          const lineColor = getSegmentColor(leg.mode, leg.line_color);
+          L.polyline(coords as L.LatLngExpression[], {
+            color: lineColor,
+            weight: leg.mode === "WALK" ? 4 : 5,
+            dashArray: leg.mode === "WALK" ? "6,6" : undefined,
+          }).addTo(group);
+          coords.forEach((c) => latLngs.push(c));
+        }
+      });
+    }
+
+    if (selectedBusRouteDetail && selectedBusRouteDetail.polyline_coordinates.length >= 2) {
+      L.polyline(selectedBusRouteDetail.polyline_coordinates as L.LatLngExpression[], {
+        color: "#DC2626",
+        weight: 5,
+      }).addTo(group);
+      selectedBusRouteDetail.stops.forEach((stop) => {
+        const busXferText =
+          stop.bus_interchanges && stop.bus_interchanges.length > 0
+            ? `<br/><span style="color:#be123c;font-size:11px;">🚌 Bus Interchange: ${stop.bus_interchanges.join(", ")}</span>`
+            : "";
+        const metroText = stop.metro_interchange
+          ? `<br/><span style="color:#475569;font-size:10px;">🚇 Nearby Metro: ${stop.metro_interchange}</span>`
+          : "";
+        L.circleMarker([stop.latitude, stop.longitude], {
+          radius: stop.is_terminal ? 7 : 5,
+          color: "#be123c",
+          fillColor: "#fff",
+          fillOpacity: 1,
+        })
+          .bindPopup(`<b>Stop ${stop.sequence}: ${stop.name}</b>${busXferText}${metroText}`)
+          .addTo(group);
+        latLngs.push([stop.latitude, stop.longitude]);
+      });
+      selectedBusRouteDetail.live_buses.forEach((bus) => {
+        L.circleMarker([bus.latitude, bus.longitude], {
+          radius: 6,
+          color: "#ffffff",
+          fillColor: bus.operator_type === "CLUSTER" ? "#EA580C" : "#16A34A",
+          fillOpacity: 0.95,
+        })
+          .bindPopup(`🚌 ${bus.vehicle_id} (${bus.speed_kmh} km/h)`)
+          .addTo(group);
+      });
+    }
+
+    if (showLiveBuses) {
+      liveBuses.forEach((bus) => {
+        L.circleMarker([bus.latitude, bus.longitude], {
+          radius: 6,
+          color: "#ffffff",
+          fillColor: bus.operator_type === "CLUSTER" ? "#EA580C" : "#16A34A",
+          fillOpacity: 0.95,
+        })
+          .bindPopup(`🚌 ${bus.vehicle_id} · ETA ${bus.eta_minutes}m`)
+          .addTo(group);
+        if (legs.length === 0 && !selectedBusRouteDetail) {
+          latLngs.push([bus.latitude, bus.longitude]);
+        }
+      });
+    }
+
+    if (pickupLocation && legs.length === 0 && !selectedBusRouteDetail) {
+      L.circleMarker([pickupLocation.latitude, pickupLocation.longitude], {
+        radius: 7,
+        color: "#ffffff",
+        fillColor: "#10B981",
+        fillOpacity: 1,
+      })
+        .bindPopup(`<b>Pickup:</b> ${pickupLocation.name}`)
+        .addTo(group);
+      latLngs.push([pickupLocation.latitude, pickupLocation.longitude]);
+    }
+    if (destLocation && legs.length === 0 && !selectedBusRouteDetail) {
+      L.circleMarker([destLocation.latitude, destLocation.longitude], {
+        radius: 7,
+        color: "#ffffff",
+        fillColor: "#EF4444",
+        fillOpacity: 1,
+      })
+        .bindPopup(`<b>Destination:</b> ${destLocation.name}`)
+        .addTo(group);
+      latLngs.push([destLocation.latitude, destLocation.longitude]);
+    }
+
+    if (latLngs.length > 0) {
+      lmap.fitBounds(L.latLngBounds(latLngs), { padding: [40, 40] });
+    }
+  }, [mapEngine, leafletReady, selectedRoute, selectedBusRouteDetail, showLiveBuses, liveBuses, pickupLocation, destLocation]);
 
   // ─── Lifecycle Effects ────────────────────────────────────────────────────
   useEffect(() => {
@@ -606,19 +905,30 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
   useEffect(() => {
     const handleResize = () => {
       olaMapRef.current?.resize();
+      leafletMapRef.current?.invalidateSize();
     };
     window.addEventListener("resize", handleResize);
     const timer = setTimeout(() => {
       olaMapRef.current?.resize();
+      leafletMapRef.current?.invalidateSize();
     }, 200);
     return () => {
       window.removeEventListener("resize", handleResize);
       clearTimeout(timer);
     };
-  }, []);
+  }, [mapEngine]);
 
   // Center on current position or route
   const handleRecenter = () => {
+    if (mapEngine === "leaflet" && leafletMapRef.current) {
+      const target = currentGPSLocation || pickupLocation;
+      if (target) {
+        leafletMapRef.current.setView([target.latitude, target.longitude], 14);
+      } else {
+        leafletMapRef.current.setView([28.6139, 77.209], 12);
+      }
+      return;
+    }
     if (olaMapRef.current) {
       if (currentGPSLocation) {
         olaMapRef.current.flyTo({
@@ -675,14 +985,18 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
       </div>
 
       {/* ── Map Canvas Container ─────────────────────────────────────────── */}
-      <div className="relative flex-1 w-full min-h-0">
+      <div className="relative flex-1 w-full min-h-0 isolate">
         {/* ── Floating Controls Bar (floats neatly inside map canvas below legend) ── */}
-        <div className="absolute top-3 left-3 z-20 flex items-center gap-1.5 bg-white/90 backdrop-blur-md p-1 rounded-xl shadow-md border border-slate-200 text-xs">
-          {/* Ola Maps Badge */}
-          <div className="flex items-center gap-1 px-2 py-1 bg-teal-50 text-teal-800 rounded-lg font-semibold text-[11px] border border-teal-200">
+        <div className="absolute top-3 left-3 z-[1100] flex items-center gap-1.5 bg-white/95 backdrop-blur-md p-1 rounded-xl shadow-md border border-slate-200 text-xs">
+          {/* Map Engine Switch Badge (Ola Maps <-> OpenStreetMap Leaflet) */}
+          <button
+            onClick={() => setMapEngine(mapEngine === "olamaps" ? "leaflet" : "olamaps")}
+            title="Switch between Ola Maps Vector and OpenStreetMap (Leaflet)"
+            className="flex items-center gap-1 px-2 py-1 bg-teal-50 text-teal-800 rounded-lg font-semibold text-[11px] border border-teal-200 hover:bg-teal-100 transition cursor-pointer"
+          >
             <Compass className="w-3.5 h-3.5 text-teal-600" />
-            <span>Ola Maps Vector</span>
-          </div>
+            <span>{mapEngine === "olamaps" ? "Ola Maps Vector" : "OpenStreetMap"}</span>
+          </button>
 
           {/* Theme Toggle (Light / Dark) */}
           <button
@@ -697,26 +1011,63 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
           <button
             onClick={handleRecenter}
             title="Center on Pickup / GPS Location"
-            className="p-1.5 rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition"
+            className="p-1.5 rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition cursor-pointer"
           >
             <Crosshair className="w-4 h-4 text-slate-600" />
           </button>
+
+          {/* Live OTD Buses Toggle */}
+          <button
+            onClick={() => setShowLiveBuses((prev) => !prev)}
+            title="Show live DTC & Cluster buses from Delhi OTD"
+            className={`flex items-center gap-1 px-2.5 py-1 rounded-lg font-semibold text-[11px] border transition cursor-pointer ${
+              showLiveBuses
+                ? "bg-emerald-600 text-white border-emerald-600"
+                : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
+            }`}
+          >
+            {liveBusesLoading ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Bus className="w-3.5 h-3.5" />
+            )}
+            <span>{showLiveBuses ? `Live Buses (${liveBuses.length})` : "Live Buses"}</span>
+          </button>
         </div>
+
+        {/* Active BusPe Route Banner */}
+        {selectedBusRouteDetail && (
+          <div className="absolute bottom-4 left-3 z-[1100] flex items-center gap-2 bg-white/95 backdrop-blur-md px-3 py-1.5 rounded-xl shadow-md border border-rose-200 text-xs">
+            <span className="px-2 py-0.5 rounded bg-rose-600 text-white font-bold">
+              Bus {selectedBusRouteDetail.route_number}
+            </span>
+            <span className="font-semibold text-slate-800 max-w-[180px] truncate">
+              {selectedBusRouteDetail.name}
+            </span>
+            <button
+              onClick={() => setSelectedBusRouteDetail(null)}
+              className="p-0.5 rounded-full text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+              title="Clear Bus Route Overlay"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
         {/* Ola Maps WebGL vector div */}
         <div
           ref={mapContainerRef}
-          className={`w-full h-full ${mapEngine === "olamaps" ? "block" : "hidden"}`}
+          className={`relative z-0 w-full h-full ${mapEngine === "olamaps" ? "block" : "hidden"}`}
         />
 
         {/* Leaflet fallback div */}
         <div
           ref={leafletContainerRef}
-          className={`w-full h-full ${mapEngine === "leaflet" ? "block" : "hidden"}`}
+          className={`relative z-0 w-full h-full ${mapEngine === "leaflet" ? "block" : "hidden"}`}
         />
 
         {/* Loading spinner overlay */}
         {mapEngine === "olamaps" && !mapLoaded && (
-          <div className="absolute inset-0 bg-white/70 backdrop-blur-xs flex items-center justify-center z-30">
+          <div className="absolute inset-0 bg-white/70 backdrop-blur-xs flex items-center justify-center z-[1150]">
             <div className="flex flex-col items-center gap-2">
               <Loader2 className="w-7 h-7 text-teal-700 animate-spin" />
               <span className="text-xs font-medium text-slate-600">Loading Ola Maps vector tiles…</span>
@@ -725,8 +1076,8 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
         )}
 
         {/* Empty state */}
-        {!selectedRoute && (
-          <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-10">
+        {!selectedRoute && !selectedBusRouteDetail && !showLiveBuses && (
+          <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-[1050]">
             <div className="bg-white/90 backdrop-blur-xs rounded-2xl px-6 py-4 border border-slate-200 shadow text-center">
               <Layers className="w-7 h-7 text-slate-300 mx-auto mb-2" />
               <p className="text-xs font-medium text-slate-500">

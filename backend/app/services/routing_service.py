@@ -11,6 +11,7 @@ from backend.app.schemas.schemas import (
 from backend.app.services.transit_service import transit_service, haversine_distance_km
 from backend.app.services.pricing_service import pricing_service
 from backend.app.services.otd_bus_service import otd_bus_service
+from backend.app.services.bus_route_catalog import find_route_stops_between
 from backend.app.services.geometry_service import (
     get_leg_route_geometry, get_geometry_source, encode_polyline, haversine_distance_m,
     validate_geometry,
@@ -636,6 +637,151 @@ class RoutingService:
                 ))
 
         # -------------------------------------------------------------
+        # 2b. Direct Walk (short trips) & Walk + Auto / Walk + Cab
+        # -------------------------------------------------------------
+        if req.mode_preference != TravelModeFilter.CAB_AUTO_ONLY and cab_dist_km <= 3.0:
+            w_m, w_s, w_poly, w_coords = get_leg_route_geometry(
+                req.origin_lat, req.origin_lon, req.dest_lat, req.dest_lon, "WALK"
+            )
+            if w_m <= 3500:
+                free_fare_est = FareEstimate(
+                    fare_inr=0.0,
+                    range_min=0.0,
+                    range_max=0.0,
+                    confidence="High",
+                    source=FareSource.ESTIMATED_FALLBACK,
+                    fare_provenance="ZERO_FARE_WALK",
+                    fare_data_status="verified ₹0 walking option",
+                    is_official_tariff=True,
+                )
+                walk_leg = self._build_leg(
+                    route_id="direct_walk",
+                    seq=1,
+                    mode=ModeType.WALK,
+                    provider="Walking",
+                    start_name=req.origin_name,
+                    start_lat=req.origin_lat,
+                    start_lon=req.origin_lon,
+                    end_name=req.dest_name,
+                    end_lat=req.dest_lat,
+                    end_lon=req.dest_lon,
+                    fare=0.0,
+                    instructions=f"Walk {int(w_m)}m directly to {req.dest_name}",
+                    line_color="#EA580C",
+                    start_dt=base_departure_dt,
+                    custom_geom=(w_m, w_s, w_poly, w_coords),
+                    fare_estimate=free_fare_est,
+                )
+                generated_routes.append(self._assemble_route(
+                    route_id=str(uuid.uuid4())[:8],
+                    title="Direct Walk",
+                    route_name="WALK",
+                    category_tag="ECO_FRIENDLY",
+                    summary_badges=["₹0 Free", "Zero Emissions", "Direct Walk"],
+                    legs=[walk_leg],
+                    fare_estimate=free_fare_est,
+                    direct_cab_fare=benchmark_fare,
+                    co2_saved_kg=round(cab_dist_km * 0.12, 2),
+                ))
+
+        if (
+            req.mode_preference in [TravelModeFilter.ALL, TravelModeFilter.CAB_AUTO_ONLY, TravelModeFilter.MIXED]
+            and cab_dist_km >= 1.5
+            and len(cab_coords) >= 3
+        ):
+            cum_km = 0.0
+            pickup_pt = None
+            max_idx = max(1, len(cab_coords) // 2)
+            for idx in range(1, max_idx + 1):
+                cum_km += haversine_distance_km(
+                    cab_coords[idx - 1][0], cab_coords[idx - 1][1],
+                    cab_coords[idx][0], cab_coords[idx][1],
+                )
+                if cum_km >= 0.35:
+                    pickup_pt = cab_coords[idx]
+                    break
+            if pickup_pt is None:
+                pickup_pt = cab_coords[min(1, len(cab_coords) - 1)]
+
+            p_lat, p_lon = float(pickup_pt[0]), float(pickup_pt[1])
+            w_m, w_s, w_poly, w_coords = get_leg_route_geometry(
+                req.origin_lat, req.origin_lon, p_lat, p_lon, "WALK"
+            )
+            if 120 <= w_m <= 800:
+                pickup_label = "Main Road Pickup Point"
+                t_pickup = base_departure_dt + timedelta(seconds=w_s)
+                for mode_enum, provider_label, cat_code, title_label, r_name, color_hex, co2_factor in [
+                    (ModeType.AUTO, "Uber Auto", "uber_auto", "Walk + Auto (Main Road Pickup)", "WALK + AUTO", "#0D9488", 0.05),
+                    (ModeType.CAB, "Uber", "uber_go", "Walk + Cab (Main Road Pickup)", "WALK + CAB", "#0D9488", 0.01),
+                ]:
+                    r_m, r_s, r_poly, r_coords = get_leg_route_geometry(
+                        p_lat, p_lon, req.dest_lat, req.dest_lon, mode_enum.value
+                    )
+                    r_km = round(r_m / 1000.0, 2)
+                    r_min = round(r_s / 60.0, 1)
+                    if r_km < 0.5:
+                        continue
+                    r_fare_est = pricing_service.get_ride_fare_estimate(
+                        db=db,
+                        provider_code="uber",
+                        category_code=cat_code,
+                        distance_km=r_km,
+                        duration_min=r_min,
+                        pickup_lat=p_lat,
+                        pickup_lon=p_lon,
+                        drop_lat=req.dest_lat,
+                        drop_lon=req.dest_lon,
+                        travel_dt=t_pickup,
+                    )
+                    w_leg = self._build_leg(
+                        route_id=str(uuid.uuid4())[:8],
+                        seq=1,
+                        mode=ModeType.WALK,
+                        provider="Walking",
+                        start_name=req.origin_name,
+                        start_lat=req.origin_lat,
+                        start_lon=req.origin_lon,
+                        end_name=pickup_label,
+                        end_lat=p_lat,
+                        end_lon=p_lon,
+                        fare=0.0,
+                        instructions=f"Walk {int(w_m)}m to {pickup_label} to save pickup wait",
+                        line_color="#EA580C",
+                        start_dt=base_departure_dt,
+                        custom_geom=(w_m, w_s, w_poly, w_coords),
+                    )
+                    r_leg = self._build_leg(
+                        route_id=str(uuid.uuid4())[:8],
+                        seq=2,
+                        mode=mode_enum,
+                        provider=provider_label,
+                        start_name=pickup_label,
+                        start_lat=p_lat,
+                        start_lon=p_lon,
+                        end_name=req.dest_name,
+                        end_lat=req.dest_lat,
+                        end_lon=req.dest_lon,
+                        fare=r_fare_est.fare_inr,
+                        instructions=f"Take {provider_label} from {pickup_label} to {req.dest_name}",
+                        line_color=color_hex,
+                        start_dt=t_pickup,
+                        vehicle_details={"vehicle_type": mode_enum.value.title(), "category": provider_label},
+                        custom_geom=(r_m, r_s, r_poly, r_coords),
+                        fare_estimate=r_fare_est,
+                    )
+                    generated_routes.append(self._assemble_route(
+                        route_id=str(uuid.uuid4())[:8],
+                        title=title_label,
+                        route_name=r_name,
+                        category_tag="CHEAPEST" if mode_enum == ModeType.AUTO else "BEST_OVERALL",
+                        summary_badges=["Walk + Ride", "Faster Pickup"],
+                        legs=[w_leg, r_leg],
+                        fare_estimate=r_fare_est,
+                        direct_cab_fare=benchmark_fare,
+                        co2_saved_kg=round(cab_dist_km * co2_factor, 2),
+                    ))
+
+        # -------------------------------------------------------------
         # 3. Multimodal Routes (Metro, Bus, Hybrid First/Last Mile)
         # -------------------------------------------------------------
         if req.mode_preference in [TravelModeFilter.ALL, TravelModeFilter.PUBLIC_ONLY, TravelModeFilter.MIXED]:
@@ -1079,9 +1225,11 @@ class RoutingService:
                     )
                     bus_details = {
                         "bus_route": ", ".join(route_numbers),
+                        "bus_no": route_numbers[0] if route_numbers else None,
                         "boarding_stop": b_origin.name,
                         "destination_stop": b_destination.name,
                         "intermediate_stops": direct_bus["intermediate_stops"],
+                        "one_delhi_qr_fare": round(bus_fare * 0.9, 1) if bus_fare > 0 else 0.0,
                         "duration_status": (
                             f"Delhi OTD live corridor speed ({live_corridor_kmh} km/h)"
                             if live_corridor_kmh
@@ -1199,7 +1347,13 @@ class RoutingService:
                     "bus_no": assigned_bus_no,
                     "category": f"Bus {assigned_bus_no}",
                     "fare_tier": bus_desc,
+                    "one_delhi_qr_fare": round(bus_fare * 0.9, 1) if bus_fare > 0 else 0.0,
                 }
+                catalog_stops = find_route_stops_between(
+                    assigned_bus_no, req.origin_lat, req.origin_lon, req.dest_lat, req.dest_lon
+                )
+                if catalog_stops:
+                    bus_veh_details.update(catalog_stops)
                 if live_bus:
                     bus_veh_details.update({
                         "live_tracking": True,
@@ -1260,6 +1414,7 @@ class RoutingService:
                     non_ac_veh = dict(bus_veh_details)
                     non_ac_veh["bus_type"] = "DTC Non-AC / Cluster"
                     non_ac_veh["fare_tier"] = non_ac_desc
+                    non_ac_veh["one_delhi_qr_fare"] = round(non_ac_fare * 0.9, 1) if non_ac_fare > 0 else 0.0
                     non_ac_est = FareEstimate(
                         fare_inr=non_ac_fare,
                         range_min=non_ac_fare,
@@ -1345,18 +1500,31 @@ class RoutingService:
                         custom_geom=(w_b1_m, w_b1_s, w_b1_poly, w_b1_coords)
                     )
                     t1 = t0 + timedelta(seconds=w_b1_s)
+                    bus_leg_details = {
+                        "bus_type": "DTC AC Low-Floor",
+                        "bus_route": f"Route {bus_no}",
+                        "bus_no": bus_no,
+                        "category": f"Bus {bus_no}",
+                        "one_delhi_qr_fare": round(bus_fare * 0.9, 1) if bus_fare > 0 else 0.0,
+                    }
+                    bus_leg_stops = find_route_stops_between(
+                        bus_no, b_orig.latitude, b_orig.longitude, interchange_stat.latitude, interchange_stat.longitude
+                    )
+                    if bus_leg_stops:
+                        bus_leg_details.update(bus_leg_stops)
+                    if live_bus:
+                        bus_leg_details.update({
+                            "live_tracking": True,
+                            "bus_registration": live_bus["nearest_bus_reg"],
+                            "live_eta_min": live_bus["eta_min"],
+                        })
                     l2 = self._build_leg(
                         route_id=str(uuid.uuid4())[:8], seq=2, mode=ModeType.BUS, provider="DTC",
                         start_name=b_orig.name, start_lat=b_orig.latitude, start_lon=b_orig.longitude,
                         end_name=f"{interchange_stat.name} Metro Station", end_lat=interchange_stat.latitude, end_lon=interchange_stat.longitude,
                         fare=bus_fare, instructions=f"Board DTC AC Bus (Route {bus_no}) from {b_orig.name} to {interchange_stat.name} Metro Station",
                         line_color="#DC2626", start_dt=t1,
-                        vehicle_details={
-                            "bus_type": "DTC AC Low-Floor",
-                            "bus_route": f"Route {bus_no}",
-                            "bus_no": bus_no,
-                            "category": f"Bus {bus_no}",
-                        },
+                        vehicle_details=bus_leg_details,
                         custom_geom=(bus_m, eff_bus_s, bus_poly, bus_coords),
                         fare_estimate=FareEstimate(
                             fare_inr=bus_fare, range_min=bus_fare, range_max=bus_fare,
@@ -1376,6 +1544,8 @@ class RoutingService:
                             "line_name": interchange_stat.line_name,
                             "station_count": metro_bus_journey["station_count"],
                             "interchanges": metro_bus_journey["interchanges"],
+                            "line_segments": metro_bus_journey.get("line_segments", []),
+                            "interchange_stations": metro_bus_journey.get("interchange_stations", []),
                             "estimated_in_vehicle_duration_seconds": metro_bus_journey["estimated_in_vehicle_duration_min"] * 60.0,
                             "estimated_internal_interchange_duration_seconds": metro_bus_journey["estimated_internal_interchange_duration_min"] * 60.0,
                             "duration_status": metro_bus_journey["duration_status"],
@@ -1463,12 +1633,14 @@ class RoutingService:
         for r in generated_routes:
             # Check maximum walking distance: limit individual walk legs to max_walking + 400m,
             # and total trip walking across multiple legs to max_walking * 1.6 + 200m
+            # (Direct Walk for short trips <= 3.5 km is preserved so users always see a ₹0 walk option)
             walk_legs = [l for l in r.legs if l.mode == ModeType.WALK]
-            if any(l.distance_meters > (req.max_walking_meters + 500) for l in walk_legs):
-                continue
-            max_allowed_walk = (req.max_walking_meters * 1.6 + 200) if len(walk_legs) >= 2 else (req.max_walking_meters + 200)
-            if r.walking_distance_meters > max_allowed_walk:
-                continue
+            if r.route_name != "WALK":
+                if any(l.distance_meters > (req.max_walking_meters + 500) for l in walk_legs):
+                    continue
+                max_allowed_walk = (req.max_walking_meters * 1.6 + 200) if len(walk_legs) >= 2 else (req.max_walking_meters + 200)
+                if r.walking_distance_meters > max_allowed_walk:
+                    continue
             # Check maximum trip budget
             if req.max_budget_inr and r.total_estimated_fare > req.max_budget_inr:
                 continue
@@ -1478,6 +1650,18 @@ class RoutingService:
                 if has_inaccessible:
                     continue
             valid_routes.append(r)
+
+        # Ensure Walk + Metro and Walk + DTC Bus suggestions are always represented if generated
+        # (unless excluded by explicit budget), even when max_walking_meters is tight
+        for required_name in ("WALK + METRO + WALK", "WALK + DTC BUS + WALK"):
+            if not any(r.route_name == required_name for r in valid_routes):
+                fallback_candidates = [
+                    r for r in generated_routes
+                    if r.route_name == required_name
+                    and (not req.max_budget_inr or r.total_estimated_fare <= req.max_budget_inr)
+                ]
+                if fallback_candidates:
+                    valid_routes.append(min(fallback_candidates, key=lambda r: r.walking_distance_meters))
 
         logger.info(
             "Route candidate diagnostics: generated=%d invalid_or_disconnected=%d valid=%d metro=%s",

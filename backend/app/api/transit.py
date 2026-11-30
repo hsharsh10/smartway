@@ -1,7 +1,9 @@
-from fastapi import APIRouter, Depends
+from typing import Optional
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from backend.app.db.database import get_db
 from backend.app.models.models import TransitStation, BusStop, TransitFareRule, ProviderVehicleCategory
+from backend.app.services.bus_route_catalog import get_bus_route_detail, list_bus_routes
 from backend.app.services.otd_bus_service import otd_bus_service
 
 router = APIRouter(prefix="/transit", tags=["Transit"])
@@ -53,9 +55,32 @@ def get_provider_categories(db: Session = Depends(get_db)):
     return cats
 
 @router.get("/live-buses")
-def get_live_buses(lat: float = 28.6328, lon: float = 77.2197, radius_km: float = 3.5, limit: int = 15):
+def get_live_buses(
+    lat: float = 28.6328,
+    lon: float = 77.2197,
+    radius_km: float = 3.5,
+    limit: int = 15,
+    max_age_seconds: int = 180,
+):
     """
-    Returns real-time DTC and Cluster bus positions, registration numbers,
+    Returns real-time DTC and Cluster bus positions, operator types, registration numbers,
     routes, and arrival ETAs from the official Delhi Open Transit Data (OTD) GTFS-RT feed.
     """
-    return otd_bus_service.get_live_buses_near(lat=lat, lon=lon, radius_km=radius_km, limit=limit)
+    return otd_bus_service.get_live_buses_near(
+        lat=lat, lon=lon, radius_km=radius_km, limit=limit, max_age_seconds=max_age_seconds
+    )
+
+
+@router.get("/bus-routes")
+def get_bus_routes(q: Optional[str] = None):
+    """Search or list Delhi NCR DTC & Cluster bus routes (BusPe / One Delhi style)."""
+    return list_bus_routes(query=q)
+
+
+@router.get("/bus-routes/{route_number}")
+def get_bus_route(route_number: str):
+    """Return ordered stops, Metro interchanges, fare slabs, polyline, and live buses for a bus route."""
+    detail = get_bus_route_detail(route_number)
+    if detail is None:
+        raise HTTPException(status_code=404, detail=f"Bus route '{route_number}' not found")
+    return detail
