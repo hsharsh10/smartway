@@ -1,4 +1,4 @@
-# GatiMarg: India's AI-Powered Multimodal Mobility Decision Engine (Delhi NCR Pilot)
+# SmartWay: India's AI-Powered Multimodal Mobility Decision Engine (Delhi NCR Pilot)
 
 [![Python 3.11](https://img.shields.io/badge/Python-3.11-blue.svg)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.110+-009688.svg)](https://fastapi.tiangolo.com/)
@@ -7,7 +7,7 @@
 [![XGBoost](https://img.shields.io/badge/XGBoost-Ensemble-orange.svg)](https://xgboost.readthedocs.io/)
 [![Tests](https://img.shields.io/badge/Tests-7%20Passed-brightgreen.svg)]()
 
-**GatiMarg** is a production-ready, intelligent multimodal transportation comparison and route optimization web application tailored for Indian urban transit, piloted in **Delhi NCR**.
+**SmartWay** is a production-ready, intelligent multimodal transportation comparison and route optimization web application tailored for Indian urban transit, piloted in **Delhi NCR**.
 
 It computes and ranks composite hybrid journeys (e.g., `Rapido Auto → DMRC Metro (Yellow Line) → Walk 300m → Destination`) against direct ride-hailing options (Uber, Ola, Rapido, Delhi Metered Auto), optimizing for travel time, cost, convenience, and carbon emissions.
 

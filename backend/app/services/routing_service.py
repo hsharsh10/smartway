@@ -18,7 +18,7 @@ from backend.app.services.geometry_service import (
 )
 from backend.app.temporal import as_utc_aware
 
-logger = logging.getLogger("gatimarg.routing")
+logger = logging.getLogger("smartway.routing")
 logging.basicConfig(level=logging.INFO)
 
 class RoutingService:

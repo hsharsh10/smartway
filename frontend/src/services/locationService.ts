@@ -3,8 +3,8 @@ import { StandardizedLocation, LocationSource } from "../types";
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || "/api/v1";
 
-const RECENT_LOCATIONS_KEY = "gatimarg_recent_locations";
-const SAVED_LOCATIONS_KEY = "gatimarg_saved_locations";
+const RECENT_LOCATIONS_KEY = "smartway_recent_locations";
+const SAVED_LOCATIONS_KEY = "smartway_saved_locations";
 const REVERSE_CACHE_TTL_MS = 30_000;
 const REVERSE_CACHE_LIMIT = 64;
 

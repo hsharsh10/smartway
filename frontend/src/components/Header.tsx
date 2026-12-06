@@ -36,7 +36,7 @@ export const Header: React.FC = () => {
           <div>
             <div className="flex items-center gap-2">
               <span className="font-bold text-slate-900 text-base sm:text-lg tracking-tight">
-                GatiMarg
+                SmartWay
               </span>
               <span className="text-[10px] font-semibold uppercase px-2 py-0.5 rounded-full bg-teal-50 text-teal-800 border border-teal-200">
                 Pilot

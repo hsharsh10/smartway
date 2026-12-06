@@ -212,8 +212,8 @@ class FareObservation(Base):
     fare_type = Column(String(10), nullable=True)  # EXACT or RANGE
     provider_distance_km = Column(Float, nullable=True)
     provider_duration_min = Column(Float, nullable=True)
-    distance_source = Column(String(20), nullable=True)  # PROVIDER, GATIMARG, UNKNOWN
-    duration_source = Column(String(20), nullable=True)  # PROVIDER, GATIMARG, UNKNOWN
+    distance_source = Column(String(20), nullable=True)  # PROVIDER, SMARTWAY, UNKNOWN
+    duration_source = Column(String(20), nullable=True)  # PROVIDER, SMARTWAY, UNKNOWN
     discount_amount = Column(Float, nullable=True)
     surge_displayed = Column(Boolean, nullable=True)
     duplicate_fingerprint = Column(String(64), nullable=True, index=True)

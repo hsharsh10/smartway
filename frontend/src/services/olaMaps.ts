@@ -175,7 +175,7 @@ export async function fetchOlaLiveDirections(
           api_key: OLA_MAPS_KEY,
         },
         headers: {
-          "X-Request-Id": `gatimarg-${Date.now()}`,
+          "X-Request-Id": `smartway-${Date.now()}`,
         },
         timeout: 6000,
       }

@@ -68,7 +68,7 @@ The benchmark template fields are:
 - `provider_code`, `category_code`: exact registry codes above.
 - `pickup_lat`, `pickup_lon`, `drop_lat`, `drop_lon`: decimal degrees, for example `28.6328` and `77.2197`.
 - `prediction_captured_at`: timezone-aware ISO-8601, for example `2026-11-24T09:15:00+05:30`.
-- `gatimarg_estimated_fare`, `gatimarg_range_min`, `gatimarg_range_max`: INR values as displayed by the API.
+- `smartway_estimated_fare`, `smartway_range_min`, `smartway_range_max`: INR values as displayed by the API.
 - `fare_source`: exact API value such as `ESTIMATED_FALLBACK`, `ML_PREDICTED`, or `OBSERVED`.
 - `confidence`: `High`, `Medium`, or `Low` when provided.
 - `route_distance_km`, `route_duration_min`: values from the route response.
@@ -180,7 +180,7 @@ python -m backend.app.cli.quote_review reject `
 
 ## Manual quote fields and formatting
 
-Use the exact fields in [manual_quotes_template.csv](../app/cli/manual_quotes_template.csv). Coordinates and amounts must be finite. Use `INR`, `EXACT`, and a positive `quoted_fare` for an exact quote. Use `PROVIDER`, `GATIMARG`, or `UNKNOWN` only for measurement-source fields. Timestamps must include a timezone, such as `2026-11-24T09:15:00+05:30`; they are normalized to naive UTC internally. Keep `evidence_uri` relative to the private evidence directory and provide a SHA-256 hash when possible.
+Use the exact fields in [manual_quotes_template.csv](../app/cli/manual_quotes_template.csv). Coordinates and amounts must be finite. Use `INR`, `EXACT`, and a positive `quoted_fare` for an exact quote. Use `PROVIDER`, `SMARTWAY`, or `UNKNOWN` only for measurement-source fields. Timestamps must include a timezone, such as `2026-11-24T09:15:00+05:30`; they are normalized to naive UTC internally. Keep `evidence_uri` relative to the private evidence directory and provide a SHA-256 hash when possible.
 
 The provider product name is the displayed product name, while `category_code` is the normalized registry code. Do not substitute a product name or category from another provider.
 

@@ -36,7 +36,7 @@ def _row(evidence, **changes):
         "provider_code": "uber", "provider_product_name": "Go", "category_code": "uber_go",
         "pickup_lat": "28.6139", "pickup_lon": "77.2090", "drop_lat": "28.6200", "drop_lon": "77.2150",
         "distance_km": "2.5", "duration_min": "12", "provider_distance_km": "",
-        "provider_duration_min": "", "distance_source": "GATIMARG", "duration_source": "GATIMARG",
+        "provider_duration_min": "", "distance_source": "SMARTWAY", "duration_source": "SMARTWAY",
         "fare_type": "EXACT", "quoted_fare": "120", "fare_min": "120", "fare_max": "120",
         "currency": "INR", "quote_captured_at": captured, "quote_expires_at": "",
         "collector_id": "collector-1", "collection_session_id": "session-1", "provider_quote_id": "quote-1",

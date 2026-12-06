@@ -5,7 +5,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./backend/app/mobility.db")
-VALIDATION_ONLY = os.getenv("GATIMARG_VALIDATION_ONLY", "").strip().lower() in {"1", "true", "yes", "on"}
+VALIDATION_ONLY = os.getenv("SMARTWAY_VALIDATION_ONLY", "").strip().lower() in {"1", "true", "yes", "on"}
 
 if VALIDATION_ONLY:
     url = make_url(DATABASE_URL)

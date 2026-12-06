@@ -8,7 +8,7 @@ from typing import List, Dict, Any, Optional
 
 from backend.app.config import settings
 
-logger = logging.getLogger("gatimarg.transit.otd")
+logger = logging.getLogger("smartway.transit.otd")
 
 # -----------------------------------------------------------------------------
 # Delhi Open Transit Data (OTD) Platform - Real-Time Bus API Integration
@@ -56,7 +56,7 @@ class OTDBusService:
     """
     Service client for Delhi Open Transit Data (OTD) real-time GTFS-RT bus feeds.
     Queries live vehicle positions, calculates distances to passenger pickup stops,
-    and supplies live bus registration numbers and real-time ETAs to GatiMarg routing.
+    and supplies live bus registration numbers and real-time ETAs to SmartWay routing.
     """
 
     def __init__(self, api_key: Optional[str] = None):
@@ -92,7 +92,7 @@ class OTDBusService:
 
                 req = urllib.request.Request(
                     self.url,
-                    headers={"User-Agent": "GatiMargDelhiTransitClient/2.0"}
+                    headers={"User-Agent": "SmartWayDelhiTransitClient/2.0"}
                 )
                 with urllib.request.urlopen(req, timeout=max(12.0, settings.provider_timeout_seconds)) as response:
                     content = response.read()

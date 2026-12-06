@@ -71,7 +71,7 @@ class ProviderSettings:
     provider_cache_seconds: float = _env_float("PROVIDER_CACHE_SECONDS", 30.0)
     provider_rate_limit_per_minute: float = _env_float("PROVIDER_RATE_LIMIT_PER_MINUTE", 60.0)
     osrm_base_url: str = os.getenv("OSRM_BASE_URL", "").rstrip("/")
-    osrm_walking_capable: bool = _env_bool("GATIMARG_OSRM_WALKING_CAPABLE", False)
+    osrm_walking_capable: bool = _env_bool("SMARTWAY_OSRM_WALKING_CAPABLE", False)
 
     @property
     def has_ola_maps_credentials(self) -> bool:

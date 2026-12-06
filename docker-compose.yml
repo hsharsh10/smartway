@@ -3,17 +3,17 @@ version: "3.9"
 services:
   db:
     image: postgis/postgis:16-3.4
-    container_name: gatimarg_postgis
+    container_name: smartway_postgis
     environment:
-      POSTGRES_DB: gatimarg_mobility
-      POSTGRES_USER: gatimarg_admin
-      POSTGRES_PASSWORD: gatimarg_secure_pass
+      POSTGRES_DB: smartway_mobility
+      POSTGRES_USER: smartway_admin
+      POSTGRES_PASSWORD: smartway_secure_pass
     ports:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U gatimarg_admin -d gatimarg_mobility"]
+      test: ["CMD-SHELL", "pg_isready -U smartway_admin -d smartway_mobility"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -22,9 +22,9 @@ services:
     build:
       context: .
       dockerfile: backend/Dockerfile
-    container_name: gatimarg_backend
+    container_name: smartway_backend
     environment:
-      - DATABASE_URL=postgresql://gatimarg_admin:gatimarg_secure_pass@db:5432/gatimarg_mobility
+      - DATABASE_URL=postgresql://smartway_admin:smartway_secure_pass@db:5432/smartway_mobility
       - PORT=8000
     ports:
       - "8000:8000"
@@ -36,7 +36,7 @@ services:
     build:
       context: ./frontend
       dockerfile: Dockerfile
-    container_name: gatimarg_frontend
+    container_name: smartway_frontend
     ports:
       - "3000:80"
     depends_on:

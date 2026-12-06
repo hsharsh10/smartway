@@ -9,7 +9,7 @@ if (typeof window !== "undefined") {
   (window as any).gm_authFailure = () => {
     hasAuthFailure = true;
     console.warn(
-      "[GatiMarg] Google Maps auth failed — billing, Maps JS API not enabled, or key restricted. Falling back."
+      "[SmartWay] Google Maps auth failed — billing, Maps JS API not enabled, or key restricted. Falling back."
     );
     window.dispatchEvent(new CustomEvent("google-maps-auth-failure"));
     callbacks.forEach((cb) => cb(false));

@@ -24,7 +24,7 @@ class FareType(str, Enum):
 
 class MeasurementSource(str, Enum):
     PROVIDER = "PROVIDER"
-    GATIMARG = "GATIMARG"
+    SMARTWAY = "SMARTWAY"
     UNKNOWN = "UNKNOWN"
 
 

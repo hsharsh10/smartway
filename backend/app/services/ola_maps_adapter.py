@@ -16,7 +16,7 @@ import httpx
 from backend.app.config import ProviderSettings, settings
 
 
-logger = logging.getLogger("gatimarg.ola_maps")
+logger = logging.getLogger("smartway.ola_maps")
 
 
 class _RedactAuthenticatedUrl(logging.Filter):

@@ -4,7 +4,7 @@ The empty template is [manual_quotes_template.csv](../app/cli/manual_quotes_temp
 
 Required fields are `provider_code`, `provider_product_name`, `category_code`, all pickup/drop coordinates, `distance_km`, `duration_min`, `fare_type`, `currency`, timezone-aware `quote_captured_at`, `collector_id`, `collection_session_id`, and `evidence_uri`. `quoted_fare` is required for both `EXACT` and `RANGE` because the existing database column is non-null; range-only input is rejected rather than converted to a midpoint. `fare_min` and `fare_max` are required for `RANGE` and must bracket `quoted_fare`. `EXACT` requires the exact amount and, when supplied, equal minimum and maximum values.
 
-Optional fields are provider distance/duration and their measurement sources, expiry, provider quote ID, evidence SHA-256, discount, surge multiplier/display flag, and notes. Controlled values are `EXACT`/`RANGE`, `PROVIDER`/`GATIMARG`/`UNKNOWN`, and `INR` for this pilot. Unknown provider measurements remain empty.
+Optional fields are provider distance/duration and their measurement sources, expiry, provider quote ID, evidence SHA-256, discount, surge multiplier/display flag, and notes. Controlled values are `EXACT`/`RANGE`, `PROVIDER`/`SMARTWAY`/`UNKNOWN`, and `INR` for this pilot. Unknown provider measurements remain empty.
 
 ## Commands (PowerShell)
 

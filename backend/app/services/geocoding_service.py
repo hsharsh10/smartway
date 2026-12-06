@@ -10,7 +10,7 @@ from backend.app.schemas.schemas import StandardizedLocation, LocationSource
 from backend.app.models.models import TransitStation, BusStop
 from backend.app.services.ola_maps_adapter import OlaMapsAuthenticationError, OlaMapsError, ola_maps_adapter
 
-logger = logging.getLogger("gatimarg.geocoding")
+logger = logging.getLogger("smartway.geocoding")
 
 # In-memory LRU cache for geocoding
 _GEOCODE_CACHE: Dict[str, Dict[str, Any]] = {}
@@ -115,7 +115,7 @@ def _provider_text(record: Dict[str, Any]) -> str:
 
 class GeocodingService:
     def __init__(self):
-        self.user_agent = "GatiMargMobilityOptimizer/2.0 (contact: admin@gatimarg.in)"
+        self.user_agent = "SmartWayMobilityOptimizer/2.0 (contact: admin@smartway.in)"
 
     def validate_coordinates(self, lat: float, lon: float) -> bool:
         """Validates that latitude and longitude fall within physical bounds."""

@@ -23,11 +23,11 @@ rewritten. Existing SQLite files receive a one-time
 `<database>.pre-stage3a1.bak` backup; the earlier
 `<database>.pre-provenance.bak` backup is never overwritten.
 
-`quoted_fare`, `distance_km` and `duration_min` remain the normalized GatiMarg
+`quoted_fare`, `distance_km` and `duration_min` remain the normalized SmartWay
 observation values. Provider-specific fields retain values displayed by the
 provider when available. `fare_min` and `fare_max` represent a displayed range
 and must not be converted into an exact quote. Nullable measurement-source
-fields mean the source is unknown; they do not imply GatiMarg ownership.
+fields mean the source is unknown; they do not imply SmartWay ownership.
 
 The review table is intended to be append-only. Future review operations must
 update an observation status and append the review event transactionally. SQLite

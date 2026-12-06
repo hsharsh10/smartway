@@ -250,7 +250,7 @@ def _call_osrm_routing(
 
     base_url = settings.osrm_base_url or "https://router.project-osrm.org"
     url = f"{base_url}/route/v1/{profile}/{origin_lon},{origin_lat};{dest_lon},{dest_lat}?overview=full&geometries=geojson"
-    req = urllib.request.Request(url, headers={"User-Agent": "GatiMargRoutingEngine/2.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "SmartWayRoutingEngine/2.0"})
     try:
         with urllib.request.urlopen(req, timeout=1.0) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -433,7 +433,7 @@ def get_bus_corridor_polyline(stops: List[Dict[str, Any]]) -> Tuple[float, float
         coords_param = ";".join(f"{s['longitude']},{s['latitude']}" for s in stops)
         base_url = settings.osrm_base_url or "https://router.project-osrm.org"
         url = f"{base_url}/route/v1/driving/{coords_param}?overview=full&geometries=geojson"
-        req = urllib.request.Request(url, headers={"User-Agent": "GatiMargRoutingEngine/2.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": "SmartWayRoutingEngine/2.0"})
         try:
             with urllib.request.urlopen(req, timeout=2.5) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
