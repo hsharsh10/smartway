@@ -38,6 +38,7 @@ export const RouteCard: React.FC<Props> = React.memo(({
 }) => {
   const [isBreakdownOpen, setIsBreakdownOpen] = useState(false);
   const openBusRouteExplorer = useMobilityStore((s) => s.openBusRouteExplorer);
+  const openMetroRouteExplorer = useMobilityStore((s) => s.openMetroRouteExplorer);
 
   // Helper for mode icons
   const getModeIcon = (mode: ModeType) => {
@@ -541,6 +542,25 @@ export const RouteCard: React.FC<Props> = React.memo(({
                           )}
                           {leg.vehicle_or_transit_details.duration_status && (
                             <div>Travel estimate: {leg.vehicle_or_transit_details.duration_status}</div>
+                          )}
+                          {leg.mode === "METRO" && (
+                            <div className="pt-0.5">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const lineHint =
+                                    leg.vehicle_or_transit_details?.line_segments?.[0]?.line ||
+                                    leg.vehicle_or_transit_details?.line_name ||
+                                    "";
+                                  openMetroRouteExplorer(lineHint);
+                                }}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-[10px] font-semibold transition cursor-pointer"
+                              >
+                                <Train className="w-3 h-3" />
+                                <span>View Metro Line &amp; Stations</span>
+                              </button>
+                            </div>
                           )}
                           {leg.vehicle_or_transit_details.bus_route && (() => {
                             const rawBusNo =

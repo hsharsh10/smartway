@@ -7,6 +7,9 @@ import {
   LiveBusVehicle,
   BusRouteSummary,
   BusRouteDetail,
+  MetroLineSummary,
+  MetroLineDetail,
+  MetroNetworkMap,
 } from "../types";
 
 const api = axios.create({
@@ -73,6 +76,35 @@ export const getBusRouteDetail = async (
     `/transit/bus-routes/${encodeURIComponent(routeNumber)}`,
     { signal }
   );
+  return response.data;
+};
+
+export const getMetroRoutes = async (
+  query?: string,
+  signal?: AbortSignal
+): Promise<MetroLineSummary[]> => {
+  const response = await api.get<MetroLineSummary[]>("/transit/metro-routes", {
+    params: query ? { q: query } : undefined,
+    signal,
+  });
+  return response.data;
+};
+
+export const getMetroRouteDetail = async (
+  lineId: string,
+  signal?: AbortSignal
+): Promise<MetroLineDetail> => {
+  const response = await api.get<MetroLineDetail>(
+    `/transit/metro-routes/${encodeURIComponent(lineId)}`,
+    { signal }
+  );
+  return response.data;
+};
+
+export const getMetroNetworkMap = async (signal?: AbortSignal): Promise<MetroNetworkMap> => {
+  const response = await api.get<MetroNetworkMap>("/transit/metro-routes/network", {
+    signal,
+  });
   return response.data;
 };
 

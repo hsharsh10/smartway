@@ -8,8 +8,8 @@ if (typeof (maplibregl as any).setWorkerUrl === "function") {
 }
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
-import { RouteOption, RouteLeg, LiveBusVehicle } from "../types";
-import { getLiveBuses } from "../api/client";
+import { RouteOption, RouteLeg, LiveBusVehicle, MetroNetworkMap } from "../types";
+import { getLiveBuses, getMetroNetworkMap } from "../api/client";
 import { locationService } from "../services/locationService";
 import { useMobilityStore } from "../store/mobilityStore";
 import {
@@ -20,6 +20,7 @@ import {
   Crosshair,
   Compass,
   Bus,
+  Train,
   X,
 } from "lucide-react";
 import {
@@ -145,6 +146,11 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
     currentGPSLocation,
     selectedBusRouteDetail,
     setSelectedBusRouteDetail,
+    selectedMetroLineDetail,
+    setSelectedMetroLineDetail,
+    showMetroNetworkMap,
+    setShowMetroNetworkMap,
+    openMetroRouteExplorer,
   } = useMobilityStore();
 
   const mapContainerRef = useRef<HTMLDivElement>(null);
@@ -168,6 +174,8 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
   const [showLiveBuses, setShowLiveBuses] = useState(false);
   const [liveBuses, setLiveBuses] = useState<LiveBusVehicle[]>([]);
   const [liveBusesLoading, setLiveBusesLoading] = useState(false);
+  const [metroNetwork, setMetroNetwork] = useState<MetroNetworkMap | null>(null);
+  const [metroNetworkLoading, setMetroNetworkLoading] = useState(false);
 
   // Helper to extract legs
   const getLegs = (route: RouteOption | null): RouteLeg[] => {
@@ -278,8 +286,56 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
         }
       }, 3000);
 
-      // Interactive Click to set location
+      // Interactive Click to inspect Metro station or set location
       map.on("click", (e: maplibregl.MapMouseEvent) => {
+        try {
+          const stationLayers = ["metro-network-stations"].filter((id) => Boolean(map.getLayer(id)));
+          if (stationLayers.length > 0) {
+            const hits = map.queryRenderedFeatures(e.point, { layers: stationLayers });
+            if (hits.length > 0) {
+              const props = hits[0].properties || {};
+              const geom = hits[0].geometry as any;
+              const coords = geom?.coordinates || [e.lngLat.lng, e.lngLat.lat];
+              const popup = new maplibregl.Popup({ offset: 14, closeButton: true })
+                .setLngLat(coords)
+                .setHTML(`
+                  <div style="font-family: system-ui, sans-serif; padding: 4px; font-size: 12px; max-width: 240px;">
+                    <div style="display:flex;align-items:center;gap:6px;">
+                      <span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${props.color || "#2563EB"};"></span>
+                      <strong style="color:#0f172a;">${props.name || "Metro Station"}</strong>
+                    </div>
+                    <div style="margin-top:3px;color:#475569;font-size:11px;">${props.displayName || props.lineName || ""}</div>
+                  </div>
+                `)
+                .addTo(map);
+              olaPopupsRef.current.push(popup);
+              return;
+            }
+          }
+          const lineLayers = ["metro-network-lines"].filter((id) => Boolean(map.getLayer(id)));
+          if (lineLayers.length > 0) {
+            const lineHits = map.queryRenderedFeatures(e.point, { layers: lineLayers });
+            if (lineHits.length > 0) {
+              const props = lineHits[0].properties || {};
+              const popup = new maplibregl.Popup({ offset: 10, closeButton: true })
+                .setLngLat(e.lngLat)
+                .setHTML(`
+                  <div style="font-family: system-ui, sans-serif; padding: 4px; font-size: 12px;">
+                    <span style="display:inline-block;padding:2px 6px;border-radius:4px;background:${props.color || "#2563EB"};color:#fff;font-weight:700;font-size:11px;">
+                      Line ${props.lineCode || ""} · ${props.displayName || ""}
+                    </span>
+                    <div style="margin-top:4px;color:#475569;font-size:11px;">
+                      ${props.stationCount || 0} stations · ${props.distanceKm || 0} km
+                    </div>
+                  </div>
+                `)
+                .addTo(map);
+              olaPopupsRef.current.push(popup);
+              return;
+            }
+          }
+        } catch {}
+
         const { lng, lat } = e.lngLat;
         const popupDiv = document.createElement("div");
         popupDiv.style.fontFamily = "system-ui, sans-serif";
@@ -363,9 +419,14 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
     const isInspectingBusRoute = Boolean(
       selectedBusRouteDetail && selectedBusRouteDetail.polyline_coordinates.length >= 2
     );
+    const isInspectingMetroLine = Boolean(
+      selectedMetroLineDetail && selectedMetroLineDetail.polyline_coordinates.length >= 2
+    );
+    const isInspectingNetwork = Boolean(showMetroNetworkMap && metroNetwork);
+    const hideRouteLegs = isInspectingBusRoute || isInspectingMetroLine || isInspectingNetwork;
 
-    // 1. Draw each individual leg polyline (hidden while inspecting a full BusPe corridor)
-    if (!isInspectingBusRoute && legs.length > 0) {
+    // 1. Draw each individual leg polyline (hidden while inspecting a transit corridor or full Metro map)
+    if (!hideRouteLegs && legs.length > 0) {
       legs.forEach((leg, index) => {
         let coords: Array<[number, number]> = [];
 
@@ -504,7 +565,7 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
     const pLon = pickupLocation?.longitude ?? (legs[0]?.decoded_coordinates?.[0]?.[1] || legs[0]?.start_location?.longitude);
     const pAddress = pickupLocation?.formatted_address || pickupLocation?.name || legs[0]?.start_location?.name || "Pickup Location";
 
-    if (!isInspectingBusRoute && pLat !== undefined && pLon !== undefined && !isNaN(pLat) && !isNaN(pLon)) {
+    if (!hideRouteLegs && pLat !== undefined && pLon !== undefined && !isNaN(pLat) && !isNaN(pLon)) {
       const pinEl = createPinDOM("#10B981", "P", `Pickup: ${pAddress} (Drag to move)`);
       const originMarker = new maplibregl.Marker({ element: pinEl, draggable: true, anchor: "bottom" })
         .setLngLat([pLon, pLat])
@@ -545,7 +606,7 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
     const dLon = destLocation?.longitude ?? (lastPoint?.[1] as number | undefined);
     const dAddress = destLocation?.formatted_address || destLocation?.name || lastLeg?.end_location?.name || "Final Destination";
 
-    if (!isInspectingBusRoute && dLat !== undefined && dLon !== undefined && !isNaN(dLat) && !isNaN(dLon)) {
+    if (!hideRouteLegs && dLat !== undefined && dLon !== undefined && !isNaN(dLat) && !isNaN(dLon)) {
       const pinEl = createPinDOM("#EF4444", "D", `Destination: ${dAddress} (Drag to move)`);
       const destMarker = new maplibregl.Marker({ element: pinEl, draggable: true, anchor: "bottom" })
         .setLngLat([dLon, dLat])
@@ -596,7 +657,7 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
     }
 
     // 5. Transfer markers
-    if (!isInspectingBusRoute && legs.length > 1) {
+    if (!hideRouteLegs && legs.length > 1) {
       for (let i = 0; i < legs.length - 1; i++) {
         const cur = legs[i];
         const nxt = legs[i + 1];
@@ -697,6 +758,227 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
       });
     }
 
+    // 6b. Selected Metro Line Overlay (when inspecting a single Metro line)
+    if (selectedMetroLineDetail && selectedMetroLineDetail.polyline_coordinates.length >= 2) {
+      const metroLineCoords = selectedMetroLineDetail.polyline_coordinates.map(
+        (c) => [c[1], c[0]] as [number, number]
+      );
+      metroLineCoords.forEach((c) => bounds.extend(c));
+      const metroSourceId = "metro-single-line-source";
+      const metroCasingId = "metro-single-line-casing";
+      const metroLayerId = "metro-single-line-layer";
+      try {
+        map.addSource(metroSourceId, {
+          type: "geojson",
+          data: {
+            type: "Feature",
+            geometry: { type: "LineString", coordinates: metroLineCoords },
+            properties: {},
+          },
+        });
+        activeLegSourcesRef.current.push(metroSourceId);
+        map.addLayer({
+          id: metroCasingId,
+          type: "line",
+          source: metroSourceId,
+          layout: { "line-cap": "round", "line-join": "round" },
+          paint: { "line-color": "#ffffff", "line-width": 8, "line-opacity": 0.9 },
+        });
+        activeLegLayersRef.current.push(metroCasingId);
+        map.addLayer({
+          id: metroLayerId,
+          type: "line",
+          source: metroSourceId,
+          layout: { "line-cap": "round", "line-join": "round" },
+          paint: { "line-color": selectedMetroLineDetail.color, "line-width": 5 },
+        });
+        activeLegLayersRef.current.push(metroLayerId);
+      } catch {}
+
+      selectedMetroLineDetail.stations.forEach((station) => {
+        const hasXfer =
+          station.interchanges.length > 0 || (station.walkway_interchanges?.length ?? 0) > 0;
+        const el = document.createElement("div");
+        el.style.cssText = `
+          width: ${station.is_terminal ? 22 : hasXfer ? 16 : 11}px;
+          height: ${station.is_terminal ? 22 : hasXfer ? 16 : 11}px;
+          border-radius: 50%;
+          background: ${station.is_terminal ? selectedMetroLineDetail.color : "#ffffff"};
+          border: ${station.is_terminal ? "3px solid #ffffff" : hasXfer ? `3px solid #0f172a` : `2.5px solid ${selectedMetroLineDetail.color}`};
+          box-shadow: 0 2px 6px rgba(0,0,0,0.28);
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          color: #ffffff;
+          font-size: 9px;
+          font-weight: 700;
+          font-family: system-ui, sans-serif;
+          cursor: pointer;
+        `;
+        if (station.is_terminal) {
+          el.textContent = station.sequence === 1 ? "S" : "E";
+        }
+        el.title = `${station.sequence}. ${station.name}`;
+
+        const m = new maplibregl.Marker({ element: el })
+          .setLngLat([station.longitude, station.latitude])
+          .addTo(map);
+
+        m.getElement().addEventListener("click", (ev: MouseEvent) => {
+          ev.stopPropagation();
+          const xferBadges = station.interchanges
+            .map(
+              (x) =>
+                `<span style="display:inline-block;padding:1px 6px;border-radius:4px;background:${x.color};color:#fff;font-size:10px;font-weight:700;margin-right:4px;margin-top:2px;">Line ${x.line_code} · ${x.line_name}</span>`
+            )
+            .join("");
+          const walkwayHtml = (station.walkway_interchanges || [])
+            .map(
+              (w) =>
+                `<div style="margin-top:3px;color:${w.color};font-size:10px;font-weight:600;">Walkway → ${w.line_name} (${w.station_name})</div>`
+            )
+            .join("");
+          const busHtml =
+            station.nearby_bus_routes && station.nearby_bus_routes.length > 0
+              ? `<div style="margin-top:3px;color:#be123c;font-size:10px;font-weight:600;">🚌 Buses: ${station.nearby_bus_routes.join(", ")}</div>`
+              : "";
+          const popup = new maplibregl.Popup({ offset: 16, closeButton: true })
+            .setLngLat([station.longitude, station.latitude])
+            .setHTML(`
+              <div style="font-family: system-ui, sans-serif; padding: 4px; font-size: 12px; max-width: 250px;">
+                <strong style="color:#0f172a;">${station.sequence}. ${station.name}</strong>
+                <div style="color:${selectedMetroLineDetail.color};font-size:11px;font-weight:700;margin-top:2px;">${selectedMetroLineDetail.display_name}</div>
+                ${xferBadges ? `<div style="margin-top:4px;">${xferBadges}</div>` : ""}
+                ${walkwayHtml}
+                ${busHtml}
+              </div>
+            `)
+            .addTo(map);
+          olaPopupsRef.current.push(popup);
+        });
+        olaMarkersRef.current.push(m);
+        bounds.extend([station.longitude, station.latitude]);
+      });
+    }
+
+    // 6c. Full Delhi NCR Metro Network Map Overlay (all lines + interchange hubs)
+    if (showMetroNetworkMap && metroNetwork && metroNetwork.lines.length > 0) {
+      const lineFeatures = metroNetwork.lines.map((line) => {
+        const coords = line.polyline_coordinates.map((c) => [c[1], c[0]] as [number, number]);
+        coords.forEach((c) => bounds.extend(c));
+        return {
+          type: "Feature" as const,
+          geometry: { type: "LineString" as const, coordinates: coords },
+          properties: {
+            lineCode: line.line_code,
+            lineName: line.line_name,
+            displayName: line.display_name,
+            color: line.color,
+            stationCount: line.station_count,
+            distanceKm: line.total_distance_km,
+          },
+        };
+      });
+
+      const stationFeatures = metroNetwork.lines.flatMap((line) =>
+        line.stations.map((st) => ({
+          type: "Feature" as const,
+          geometry: { type: "Point" as const, coordinates: [st.longitude, st.latitude] },
+          properties: {
+            name: st.name,
+            lineName: line.line_name,
+            displayName: line.display_name,
+            color: line.color,
+            isInterchange: st.is_interchange,
+            isTerminal: st.is_terminal,
+          },
+        }))
+      );
+
+      try {
+        map.addSource("metro-network-lines-src", {
+          type: "geojson",
+          data: { type: "FeatureCollection", features: lineFeatures },
+        });
+        activeLegSourcesRef.current.push("metro-network-lines-src");
+
+        map.addLayer({
+          id: "metro-network-lines-casing",
+          type: "line",
+          source: "metro-network-lines-src",
+          layout: { "line-cap": "round", "line-join": "round" },
+          paint: { "line-color": "#ffffff", "line-width": 6, "line-opacity": 0.75 },
+        });
+        activeLegLayersRef.current.push("metro-network-lines-casing");
+
+        map.addLayer({
+          id: "metro-network-lines",
+          type: "line",
+          source: "metro-network-lines-src",
+          layout: { "line-cap": "round", "line-join": "round" },
+          paint: { "line-color": ["get", "color"], "line-width": 3.5 },
+        });
+        activeLegLayersRef.current.push("metro-network-lines");
+
+        map.addSource("metro-network-stations-src", {
+          type: "geojson",
+          data: { type: "FeatureCollection", features: stationFeatures },
+        });
+        activeLegSourcesRef.current.push("metro-network-stations-src");
+
+        map.addLayer({
+          id: "metro-network-stations",
+          type: "circle",
+          source: "metro-network-stations-src",
+          paint: {
+            "circle-radius": ["case", ["get", "isInterchange"], 6, ["get", "isTerminal"], 5.5, 3.5],
+            "circle-color": "#ffffff",
+            "circle-stroke-color": ["case", ["get", "isInterchange"], "#0f172a", ["get", "color"]],
+            "circle-stroke-width": ["case", ["get", "isInterchange"], 2.5, 2],
+          },
+        });
+        activeLegLayersRef.current.push("metro-network-stations");
+      } catch {}
+
+      metroNetwork.interchange_hubs.forEach((hub) => {
+        const el = document.createElement("div");
+        el.style.cssText = `
+          width: 14px;
+          height: 14px;
+          border-radius: 50%;
+          background: #ffffff;
+          border: 3px solid #0f172a;
+          box-shadow: 0 2px 6px rgba(0,0,0,0.35);
+          cursor: pointer;
+        `;
+        el.title = `${hub.name} Interchange (${hub.lines.map((l) => l.line_name).join(" · ")})`;
+        const m = new maplibregl.Marker({ element: el })
+          .setLngLat([hub.longitude, hub.latitude])
+          .addTo(map);
+        m.getElement().addEventListener("click", (ev: MouseEvent) => {
+          ev.stopPropagation();
+          const badges = hub.lines
+            .map(
+              (l) =>
+                `<span style="display:inline-block;padding:1px 6px;border-radius:4px;background:${l.color};color:#fff;font-size:10px;font-weight:700;margin-right:4px;margin-top:3px;">Line ${l.line_code} · ${l.line_name}</span>`
+            )
+            .join("");
+          const popup = new maplibregl.Popup({ offset: 14, closeButton: true })
+            .setLngLat([hub.longitude, hub.latitude])
+            .setHTML(`
+              <div style="font-family: system-ui, sans-serif; padding: 4px; font-size: 12px; max-width: 250px;">
+                <strong style="color:#0f172a;">🔀 ${hub.name}</strong>
+                <div style="font-size:10px;color:#64748b;margin-top:1px;">Metro Interchange Hub</div>
+                <div style="margin-top:4px;">${badges}</div>
+              </div>
+            `)
+            .addTo(map);
+          olaPopupsRef.current.push(popup);
+        });
+        olaMarkersRef.current.push(m);
+      });
+    }
+
     // 7. Live Buses Radar Overlay (One Delhi / BusPe live vehicle feed)
     if (showLiveBuses && liveBuses.length > 0) {
       liveBuses.forEach((bus) => {
@@ -729,7 +1011,46 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
         duration: 800,
       });
     }
-  }, [selectedRoute, selectedBusRouteDetail, showLiveBuses, liveBuses, pickupLocation, destLocation, currentGPSLocation, clearOlaOverlays, setPickupLocation, setDestLocation]);
+  }, [
+    selectedRoute,
+    selectedBusRouteDetail,
+    selectedMetroLineDetail,
+    showMetroNetworkMap,
+    metroNetwork,
+    showLiveBuses,
+    liveBuses,
+    pickupLocation,
+    destLocation,
+    currentGPSLocation,
+    clearOlaOverlays,
+    setPickupLocation,
+    setDestLocation,
+  ]);
+
+  // Fetch complete Metro network map when Metro Map overlay is active
+  useEffect(() => {
+    if (!showMetroNetworkMap || metroNetwork) return;
+    let cancelled = false;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      setMetroNetworkLoading(true);
+      getMetroNetworkMap(controller.signal)
+        .then((data) => {
+          if (!cancelled) {
+            setMetroNetwork(data);
+            setMetroNetworkLoading(false);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setMetroNetworkLoading(false);
+        });
+    }, 0);
+    return () => {
+      cancelled = true;
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [showMetroNetworkMap, metroNetwork]);
 
   // Fetch live OTD buses when Live Buses toggle is active
   useEffect(() => {
@@ -765,8 +1086,13 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
     const isInspectingBusRoute = Boolean(
       selectedBusRouteDetail && selectedBusRouteDetail.polyline_coordinates.length >= 2
     );
+    const isInspectingMetroLine = Boolean(
+      selectedMetroLineDetail && selectedMetroLineDetail.polyline_coordinates.length >= 2
+    );
+    const isInspectingNetwork = Boolean(showMetroNetworkMap && metroNetwork);
+    const hideRouteLegs = isInspectingBusRoute || isInspectingMetroLine || isInspectingNetwork;
 
-    if (!isInspectingBusRoute) {
+    if (!hideRouteLegs) {
       legs.forEach((leg) => {
         const coords = leg.decoded_coordinates || leg.path_coords || [];
         if (coords.length >= 2) {
@@ -816,6 +1142,54 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
       });
     }
 
+    if (selectedMetroLineDetail && selectedMetroLineDetail.polyline_coordinates.length >= 2) {
+      L.polyline(selectedMetroLineDetail.polyline_coordinates as L.LatLngExpression[], {
+        color: selectedMetroLineDetail.color,
+        weight: 5,
+      }).addTo(group);
+      selectedMetroLineDetail.stations.forEach((st) => {
+        const hasXfer = st.interchanges.length > 0 || (st.walkway_interchanges?.length ?? 0) > 0;
+        const xferHtml = st.interchanges.length
+          ? `<br/><span style="color:#1e40af;font-size:11px;">Interchange: ${st.interchanges.map((x) => x.line_name).join(", ")}</span>`
+          : "";
+        L.circleMarker([st.latitude, st.longitude], {
+          radius: st.is_terminal ? 7 : hasXfer ? 6 : 4,
+          color: hasXfer ? "#0f172a" : selectedMetroLineDetail.color,
+          fillColor: st.is_terminal ? selectedMetroLineDetail.color : "#fff",
+          fillOpacity: 1,
+          weight: hasXfer ? 2.5 : 2,
+        })
+          .bindPopup(`<b>${st.sequence}. ${st.name}</b><br/>${selectedMetroLineDetail.display_name}${xferHtml}`)
+          .addTo(group);
+        latLngs.push([st.latitude, st.longitude]);
+      });
+    }
+
+    if (showMetroNetworkMap && metroNetwork) {
+      metroNetwork.lines.forEach((line) => {
+        if (line.polyline_coordinates.length >= 2) {
+          L.polyline(line.polyline_coordinates as L.LatLngExpression[], {
+            color: line.color,
+            weight: 3.5,
+          })
+            .bindPopup(`<b>Line ${line.line_code} · ${line.display_name}</b><br/>${line.station_count} stations · ${line.total_distance_km} km`)
+            .addTo(group);
+          line.polyline_coordinates.forEach((c) => latLngs.push(c));
+        }
+        line.stations.forEach((st) => {
+          L.circleMarker([st.latitude, st.longitude], {
+            radius: st.is_interchange ? 5 : 3,
+            color: st.is_interchange ? "#0f172a" : line.color,
+            fillColor: "#ffffff",
+            fillOpacity: 1,
+            weight: st.is_interchange ? 2 : 1.5,
+          })
+            .bindPopup(`<b>${st.name}</b><br/>${line.display_name}`)
+            .addTo(group);
+        });
+      });
+    }
+
     if (showLiveBuses) {
       liveBuses.forEach((bus) => {
         L.circleMarker([bus.latitude, bus.longitude], {
@@ -826,13 +1200,13 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
         })
           .bindPopup(`🚌 ${bus.vehicle_id} · ETA ${bus.eta_minutes}m`)
           .addTo(group);
-        if (legs.length === 0 && !selectedBusRouteDetail) {
+        if (legs.length === 0 && !hideRouteLegs) {
           latLngs.push([bus.latitude, bus.longitude]);
         }
       });
     }
 
-    if (pickupLocation && legs.length === 0 && !selectedBusRouteDetail) {
+    if (pickupLocation && legs.length === 0 && !hideRouteLegs) {
       L.circleMarker([pickupLocation.latitude, pickupLocation.longitude], {
         radius: 7,
         color: "#ffffff",
@@ -843,7 +1217,7 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
         .addTo(group);
       latLngs.push([pickupLocation.latitude, pickupLocation.longitude]);
     }
-    if (destLocation && legs.length === 0 && !selectedBusRouteDetail) {
+    if (destLocation && legs.length === 0 && !hideRouteLegs) {
       L.circleMarker([destLocation.latitude, destLocation.longitude], {
         radius: 7,
         color: "#ffffff",
@@ -858,7 +1232,7 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
     if (latLngs.length > 0) {
       lmap.fitBounds(L.latLngBounds(latLngs), { padding: [40, 40] });
     }
-  }, [mapEngine, leafletReady, selectedRoute, selectedBusRouteDetail, showLiveBuses, liveBuses, pickupLocation, destLocation]);
+  }, [mapEngine, leafletReady, selectedRoute, selectedBusRouteDetail, selectedMetroLineDetail, showMetroNetworkMap, metroNetwork, showLiveBuses, liveBuses, pickupLocation, destLocation]);
 
   // ─── Lifecycle Effects ────────────────────────────────────────────────────
   useEffect(() => {
@@ -1016,6 +1390,24 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
             <Crosshair className="w-4 h-4 text-slate-600" />
           </button>
 
+          {/* Delhi Metro Network Map Toggle */}
+          <button
+            onClick={() => setShowMetroNetworkMap(!showMetroNetworkMap)}
+            title="Show interactive Delhi Metro Network Map (all lines & interchanges)"
+            className={`flex items-center gap-1 px-2.5 py-1 rounded-lg font-semibold text-[11px] border transition cursor-pointer ${
+              showMetroNetworkMap
+                ? "bg-blue-600 text-white border-blue-600"
+                : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
+            }`}
+          >
+            {metroNetworkLoading ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Train className="w-3.5 h-3.5" />
+            )}
+            <span>{showMetroNetworkMap ? "Metro Map On" : "Metro Map"}</span>
+          </button>
+
           {/* Live OTD Buses Toggle */}
           <button
             onClick={() => setShowLiveBuses((prev) => !prev)}
@@ -1034,6 +1426,68 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
             <span>{showLiveBuses ? `Live Buses (${liveBuses.length})` : "Live Buses"}</span>
           </button>
         </div>
+
+        {/* Active Metro Line Banner */}
+        {selectedMetroLineDetail && (
+          <div className="absolute bottom-4 left-3 z-[1100] flex items-center gap-2 bg-white/95 backdrop-blur-md px-3 py-1.5 rounded-xl shadow-md border border-blue-200 text-xs">
+            <span
+              className="px-2 py-0.5 rounded text-white font-bold"
+              style={{ backgroundColor: selectedMetroLineDetail.color }}
+            >
+              Line {selectedMetroLineDetail.line_code} · {selectedMetroLineDetail.line_name}
+            </span>
+            <span className="font-semibold text-slate-800 max-w-[180px] truncate">
+              {selectedMetroLineDetail.corridor_label}
+            </span>
+            <button
+              onClick={() => setShowMetroNetworkMap(true)}
+              className="px-2 py-0.5 rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 font-semibold text-[11px] cursor-pointer"
+            >
+              All Lines
+            </button>
+            <button
+              onClick={() => setSelectedMetroLineDetail(null)}
+              className="p-0.5 rounded-full text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+              title="Clear Metro Line Overlay"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Active Full Metro Network Map Legend */}
+        {showMetroNetworkMap && metroNetwork && (
+          <div className="absolute bottom-3 left-3 right-3 z-[1100] bg-white/95 backdrop-blur-md px-3 py-2 rounded-xl shadow-md border border-blue-200 flex items-center justify-between gap-2 flex-wrap text-[11px]">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="font-bold text-slate-800 mr-1">
+                Delhi NCR Metro ({metroNetwork.total_lines} lines · {metroNetwork.total_stations} stns):
+              </span>
+              {metroNetwork.lines.map((line) => (
+                <button
+                  key={line.line_name}
+                  type="button"
+                  onClick={() => openMetroRouteExplorer(line.line_name)}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-50 hover:bg-slate-100 border border-slate-200 font-semibold text-slate-700 cursor-pointer"
+                  title={`Inspect ${line.display_name}`}
+                >
+                  <span
+                    className="w-2.5 h-2.5 rounded-full shrink-0"
+                    style={{ backgroundColor: line.color }}
+                  />
+                  <span>{line.line_name}</span>
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowMetroNetworkMap(false)}
+              className="p-1 rounded-full text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer shrink-0"
+              title="Close Full Metro Map"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* Active BusPe Route Banner */}
         {selectedBusRouteDetail && (
@@ -1076,7 +1530,7 @@ export const MapView: React.FC<Props> = ({ selectedRoute }) => {
         )}
 
         {/* Empty state */}
-        {!selectedRoute && !selectedBusRouteDetail && !showLiveBuses && (
+        {!selectedRoute && !selectedBusRouteDetail && !selectedMetroLineDetail && !showMetroNetworkMap && !showLiveBuses && (
           <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-[1050]">
             <div className="bg-white/90 backdrop-blur-xs rounded-2xl px-6 py-4 border border-slate-200 shadow text-center">
               <Layers className="w-7 h-7 text-slate-300 mx-auto mb-2" />

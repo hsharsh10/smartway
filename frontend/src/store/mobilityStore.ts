@@ -7,6 +7,7 @@ import {
   TravelModeFilter,
   StandardizedLocation,
   BusRouteDetail,
+  MetroLineDetail,
 } from "../types";
 import { checkBackendHealth, searchRoutes } from "../api/client";
 import { generateSampleRoutes } from "../services/sampleRoutes";
@@ -53,6 +54,10 @@ interface MobilityState {
   showBusExplorerModal: boolean;
   busExplorerQuery: string;
   selectedBusRouteDetail: BusRouteDetail | null;
+  showMetroExplorerModal: boolean;
+  metroExplorerQuery: string;
+  selectedMetroLineDetail: MetroLineDetail | null;
+  showMetroNetworkMap: boolean;
   activePriorityTab: RoutePriority;
   activeView: "cards" | "map";
   hasSearched: boolean;
@@ -81,6 +86,10 @@ interface MobilityState {
   openBusRouteExplorer: (routeNumber?: string) => void;
   setShowBusExplorerModal: (show: boolean) => void;
   setSelectedBusRouteDetail: (detail: BusRouteDetail | null) => void;
+  openMetroRouteExplorer: (lineOrStation?: string) => void;
+  setShowMetroExplorerModal: (show: boolean) => void;
+  setSelectedMetroLineDetail: (detail: MetroLineDetail | null) => void;
+  setShowMetroNetworkMap: (show: boolean) => void;
   setActivePriorityTab: (priority: RoutePriority) => void;
   setActiveView: (view: "cards" | "map") => void;
   setModePreference: (mode: TravelModeFilter) => void;
@@ -134,6 +143,10 @@ export const useMobilityStore = create<MobilityState>((set, get) => ({
   showBusExplorerModal: false,
   busExplorerQuery: "",
   selectedBusRouteDetail: null,
+  showMetroExplorerModal: false,
+  metroExplorerQuery: "",
+  selectedMetroLineDetail: null,
+  showMetroNetworkMap: false,
   activePriorityTab: "best_overall",
   activeView: "cards",
   hasSearched: false,
@@ -218,13 +231,31 @@ export const useMobilityStore = create<MobilityState>((set, get) => ({
   openLocationPicker: (target) => set({ isPickerOpen: true, pickerTarget: target }),
   closeLocationPicker: () => set({ isPickerOpen: false }),
 
-  setSelectedRoute: (route) => set({ selectedRoute: route, selectedBusRouteDetail: null }),
+  setSelectedRoute: (route) =>
+    set({ selectedRoute: route, selectedBusRouteDetail: null, selectedMetroLineDetail: null }),
   setShowPreferencesModal: (show) => set({ showPreferencesModal: show }),
   setShowMetricsModal: (show) => set({ showMetricsModal: show }),
   openBusRouteExplorer: (routeNumber) =>
     set({ showBusExplorerModal: true, busExplorerQuery: routeNumber || "" }),
   setShowBusExplorerModal: (show) => set({ showBusExplorerModal: show }),
-  setSelectedBusRouteDetail: (detail) => set({ selectedBusRouteDetail: detail }),
+  setSelectedBusRouteDetail: (detail) =>
+    set({
+      selectedBusRouteDetail: detail,
+      ...(detail ? { selectedMetroLineDetail: null, showMetroNetworkMap: false } : {}),
+    }),
+  openMetroRouteExplorer: (lineOrStation) =>
+    set({ showMetroExplorerModal: true, metroExplorerQuery: lineOrStation || "" }),
+  setShowMetroExplorerModal: (show) => set({ showMetroExplorerModal: show }),
+  setSelectedMetroLineDetail: (detail) =>
+    set({
+      selectedMetroLineDetail: detail,
+      ...(detail ? { selectedBusRouteDetail: null, showMetroNetworkMap: false } : {}),
+    }),
+  setShowMetroNetworkMap: (show) =>
+    set({
+      showMetroNetworkMap: show,
+      ...(show ? { selectedMetroLineDetail: null, selectedBusRouteDetail: null } : {}),
+    }),
   setActiveView: (view) => set({ activeView: view }),
   setLocationError: (err) => set({ locationError: err }),
 

@@ -4,6 +4,11 @@ from sqlalchemy.orm import Session
 from backend.app.db.database import get_db
 from backend.app.models.models import TransitStation, BusStop, TransitFareRule, ProviderVehicleCategory
 from backend.app.services.bus_route_catalog import get_bus_route_detail, list_bus_routes
+from backend.app.services.metro_route_catalog import (
+    get_metro_line_detail,
+    get_metro_network_map,
+    list_metro_lines,
+)
 from backend.app.services.otd_bus_service import otd_bus_service
 
 router = APIRouter(prefix="/transit", tags=["Transit"])
@@ -83,4 +88,25 @@ def get_bus_route(route_number: str):
     detail = get_bus_route_detail(route_number)
     if detail is None:
         raise HTTPException(status_code=404, detail=f"Bus route '{route_number}' not found")
+    return detail
+
+
+@router.get("/metro-routes")
+def get_metro_routes(q: Optional[str] = None):
+    """Search or list Delhi NCR Metro lines by line name, code, or station name."""
+    return list_metro_lines(query=q)
+
+
+@router.get("/metro-routes/network")
+def get_metro_network():
+    """Return all Delhi NCR Metro lines, polylines, and interchange hubs for the full network map."""
+    return get_metro_network_map()
+
+
+@router.get("/metro-routes/{line_id}")
+def get_metro_route(line_id: str):
+    """Return ordered stations, interchanges, DMRC fare slabs, and polyline for a Metro line."""
+    detail = get_metro_line_detail(line_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail=f"Metro line '{line_id}' not found")
     return detail

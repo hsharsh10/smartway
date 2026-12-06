@@ -8,6 +8,7 @@ import { RouteDetailModal } from "./components/RouteDetailModal";
 import { PreferencesModal } from "./components/PreferencesModal";
 import { MLTransparencyModal } from "./components/MLTransparencyModal";
 import { BusRouteExplorerModal } from "./components/BusRouteExplorerModal";
+import { MetroRouteExplorerModal } from "./components/MetroRouteExplorerModal";
 import { LocationPickerModal } from "./components/LocationPickerModal";
 import { useMobilityStore } from "./store/mobilityStore";
 import { RouteOption } from "./types";
@@ -122,6 +123,7 @@ export const App: React.FC = () => {
       <PreferencesModal />
       <MLTransparencyModal />
       <BusRouteExplorerModal />
+      <MetroRouteExplorerModal />
       <LocationPickerModal
         isOpen={isPickerOpen}
         onClose={closeLocationPicker}

@@ -6,99 +6,13 @@ from backend.app.models.models import (
     MobilityProvider, ProviderVehicleCategory, FareObservation, UserPreference
 )
 from backend.app.services.pricing_service import normalize_observation_timestamp
+from backend.app.services.metro_route_catalog import get_seed_metro_stations
 from backend.app.provenance import FareClassification, VerificationStatus
 import random
 from datetime import datetime, timedelta
 
-# Detailed Delhi NCR Stations dataset
-DELHI_METRO_STATIONS = [
-    # Yellow Line
-    {"name": "Samaypur Badli", "line": "Yellow", "color": "#FACC15", "lat": 28.7454, "lon": 77.1352, "order": 1, "interchange": False, "interchange_lines": ""},
-    {"name": "Azadpur", "line": "Yellow", "color": "#FACC15", "lat": 28.7071, "lon": 77.1788, "order": 2, "interchange": True, "interchange_lines": "Pink"},
-    {"name": "Kashmere Gate", "line": "Yellow", "color": "#FACC15", "lat": 28.6675, "lon": 77.2285, "order": 3, "interchange": True, "interchange_lines": "Red,Violet"},
-    {"name": "Chandni Chowk", "line": "Yellow", "color": "#FACC15", "lat": 28.6578, "lon": 77.2301, "order": 4, "interchange": False, "interchange_lines": ""},
-    {"name": "New Delhi", "line": "Yellow", "color": "#FACC15", "lat": 28.6431, "lon": 77.2223, "order": 5, "interchange": True, "interchange_lines": "Airport Express"},
-    {"name": "Rajiv Chowk", "line": "Yellow", "color": "#FACC15", "lat": 28.6328, "lon": 77.2197, "order": 6, "interchange": True, "interchange_lines": "Blue"},
-    {"name": "Patel Chowk", "line": "Yellow", "color": "#FACC15", "lat": 28.6231, "lon": 77.2139, "order": 7, "interchange": False, "interchange_lines": ""},
-    {"name": "Central Secretariat", "line": "Yellow", "color": "#FACC15", "lat": 28.6146, "lon": 77.2119, "order": 8, "interchange": True, "interchange_lines": "Violet"},
-    {"name": "Udyog Bhawan", "line": "Yellow", "color": "#FACC15", "lat": 28.6115, "lon": 77.2125, "order": 9, "interchange": False, "interchange_lines": ""},
-    {"name": "Lok Kalyan Marg", "line": "Yellow", "color": "#FACC15", "lat": 28.5997, "lon": 77.2120, "order": 10, "interchange": False, "interchange_lines": ""},
-    {"name": "Jor Bagh", "line": "Yellow", "color": "#FACC15", "lat": 28.5869, "lon": 77.2123, "order": 11, "interchange": False, "interchange_lines": ""},
-    {"name": "Dilli Haat - INA", "line": "Yellow", "color": "#FACC15", "lat": 28.5744, "lon": 77.2098, "order": 12, "interchange": True, "interchange_lines": "Pink"},
-    {"name": "AIIMS", "line": "Yellow", "color": "#FACC15", "lat": 28.5683, "lon": 77.2078, "order": 13, "interchange": False, "interchange_lines": ""},
-    {"name": "Green Park", "line": "Yellow", "color": "#FACC15", "lat": 28.5588, "lon": 77.2065, "order": 14, "interchange": False, "interchange_lines": ""},
-    {"name": "Hauz Khas", "line": "Yellow", "color": "#FACC15", "lat": 28.5431, "lon": 77.2064, "order": 15, "interchange": True, "interchange_lines": "Magenta"},
-    {"name": "Malviya Nagar", "line": "Yellow", "color": "#FACC15", "lat": 28.5284, "lon": 77.2069, "order": 16, "interchange": False, "interchange_lines": ""},
-    {"name": "Saket", "line": "Yellow", "color": "#FACC15", "lat": 28.5204, "lon": 77.2016, "order": 17, "interchange": False, "interchange_lines": ""},
-    {"name": "Qutab Minar", "line": "Yellow", "color": "#FACC15", "lat": 28.5029, "lon": 77.1861, "order": 18, "interchange": False, "interchange_lines": ""},
-    {"name": "Chhatarpur", "line": "Yellow", "color": "#FACC15", "lat": 28.5061, "lon": 77.1742, "order": 19, "interchange": False, "interchange_lines": ""},
-    {"name": "Sikanderpur", "line": "Yellow", "color": "#FACC15", "lat": 28.4820, "lon": 77.0932, "order": 20, "interchange": True, "interchange_lines": "Rapid Metro"},
-    {"name": "MG Road Gurugram", "line": "Yellow", "color": "#FACC15", "lat": 28.4797, "lon": 77.0803, "order": 21, "interchange": False, "interchange_lines": ""},
-    {"name": "IFFCO Chowk", "line": "Yellow", "color": "#FACC15", "lat": 28.4721, "lon": 77.0725, "order": 22, "interchange": False, "interchange_lines": ""},
-    {"name": "Millennium City Centre", "line": "Yellow", "color": "#FACC15", "lat": 28.4593, "lon": 77.0726, "order": 23, "interchange": False, "interchange_lines": ""},
-
-    # Blue Line (Main)
-    {"name": "Dwarka Sector 21", "line": "Blue", "color": "#2563EB", "lat": 28.5522, "lon": 77.0583, "order": 1, "interchange": True, "interchange_lines": "Airport Express"},
-    {"name": "Dwarka Mor", "line": "Blue", "color": "#2563EB", "lat": 28.6192, "lon": 77.0326, "order": 2, "interchange": False, "interchange_lines": ""},
-    {"name": "Uttam Nagar East", "line": "Blue", "color": "#2563EB", "lat": 28.6253, "lon": 77.0652, "order": 3, "interchange": False, "interchange_lines": ""},
-    {"name": "Janakpuri West", "line": "Blue", "color": "#2563EB", "lat": 28.6294, "lon": 77.0777, "order": 4, "interchange": True, "interchange_lines": "Magenta"},
-    {"name": "Rajouri Garden", "line": "Blue", "color": "#2563EB", "lat": 28.6492, "lon": 77.1226, "order": 5, "interchange": True, "interchange_lines": "Pink"},
-    {"name": "Kirti Nagar", "line": "Blue", "color": "#2563EB", "lat": 28.6558, "lon": 77.1511, "order": 6, "interchange": True, "interchange_lines": "Green"},
-    {"name": "Karol Bagh", "line": "Blue", "color": "#2563EB", "lat": 28.6443, "lon": 77.1903, "order": 7, "interchange": False, "interchange_lines": ""},
-    {"name": "RK Ashram Marg", "line": "Blue", "color": "#2563EB", "lat": 28.6392, "lon": 77.2091, "order": 8, "interchange": False, "interchange_lines": ""},
-    {"name": "Rajiv Chowk (Blue)", "line": "Blue", "color": "#2563EB", "lat": 28.6328, "lon": 77.2197, "order": 9, "interchange": True, "interchange_lines": "Yellow"},
-    {"name": "Barakhamba Road", "line": "Blue", "color": "#2563EB", "lat": 28.6307, "lon": 77.2274, "order": 10, "interchange": False, "interchange_lines": ""},
-    {"name": "Mandi House", "line": "Blue", "color": "#2563EB", "lat": 28.6258, "lon": 77.2341, "order": 11, "interchange": True, "interchange_lines": "Violet"},
-    {"name": "Supreme Court", "line": "Blue", "color": "#2563EB", "lat": 28.6209, "lon": 77.2428, "order": 12, "interchange": False, "interchange_lines": ""},
-    {"name": "Yamuna Bank", "line": "Blue", "color": "#2563EB", "lat": 28.6241, "lon": 77.2638, "order": 13, "interchange": True, "interchange_lines": "Blue-Branch"},
-    {"name": "Mayur Vihar-I", "line": "Blue", "color": "#2563EB", "lat": 28.6047, "lon": 77.2947, "order": 14, "interchange": True, "interchange_lines": "Pink"},
-    {"name": "Akshardham", "line": "Blue", "color": "#2563EB", "lat": 28.6180, "lon": 77.2790, "order": 15, "interchange": False, "interchange_lines": ""},
-    {"name": "Noida Sector 15", "line": "Blue", "color": "#2563EB", "lat": 28.5855, "lon": 77.3117, "order": 16, "interchange": False, "interchange_lines": ""},
-    {"name": "Noida Sector 16", "line": "Blue", "color": "#2563EB", "lat": 28.5786, "lon": 77.3175, "order": 17, "interchange": False, "interchange_lines": ""},
-    {"name": "Noida Sector 18", "line": "Blue", "color": "#2563EB", "lat": 28.5708, "lon": 77.3261, "order": 18, "interchange": False, "interchange_lines": ""},
-    {"name": "Botanical Garden", "line": "Blue", "color": "#2563EB", "lat": 28.5641, "lon": 77.3342, "order": 19, "interchange": True, "interchange_lines": "Magenta"},
-    {"name": "Noida City Centre", "line": "Blue", "color": "#2563EB", "lat": 28.5747, "lon": 77.3561, "order": 20, "interchange": False, "interchange_lines": ""},
-    {"name": "Noida Sector 52", "line": "Blue", "color": "#2563EB", "lat": 28.5912, "lon": 77.3712, "order": 21, "interchange": True, "interchange_lines": "Aqua"},
-    {"name": "Noida Electronic City", "line": "Blue", "color": "#2563EB", "lat": 28.6277, "lon": 77.3725, "order": 22, "interchange": False, "interchange_lines": ""},
-
-    # Magenta Line
-    {"name": "Janakpuri West (Magenta)", "line": "Magenta", "color": "#E11D48", "lat": 28.6294, "lon": 77.0777, "order": 1, "interchange": True, "interchange_lines": "Blue"},
-    {"name": "Terminal 1 IGI Airport", "line": "Magenta", "color": "#E11D48", "lat": 28.5583, "lon": 77.1189, "order": 2, "interchange": False, "interchange_lines": ""},
-    {"name": "Vasant Vihar", "line": "Magenta", "color": "#E11D48", "lat": 28.5611, "lon": 77.1583, "order": 3, "interchange": False, "interchange_lines": ""},
-    {"name": "Munirka", "line": "Magenta", "color": "#E11D48", "lat": 28.5581, "lon": 77.1739, "order": 4, "interchange": False, "interchange_lines": ""},
-    {"name": "IIT Delhi", "line": "Magenta", "color": "#E11D48", "lat": 28.5472, "lon": 77.1953, "order": 5, "interchange": False, "interchange_lines": ""},
-    {"name": "Hauz Khas (Magenta)", "line": "Magenta", "color": "#E11D48", "lat": 28.5431, "lon": 77.2064, "order": 6, "interchange": True, "interchange_lines": "Yellow"},
-    {"name": "Panchsheel Park", "line": "Magenta", "color": "#E11D48", "lat": 28.5433, "lon": 77.2181, "order": 7, "interchange": False, "interchange_lines": ""},
-    {"name": "Greater Kailash", "line": "Magenta", "color": "#E11D48", "lat": 28.5422, "lon": 77.2344, "order": 8, "interchange": False, "interchange_lines": ""},
-    {"name": "Nehru Enclave", "line": "Magenta", "color": "#E11D48", "lat": 28.5447, "lon": 77.2519, "order": 9, "interchange": False, "interchange_lines": ""},
-    {"name": "Kalkaji Mandir", "line": "Magenta", "color": "#E11D48", "lat": 28.5494, "lon": 77.2606, "order": 10, "interchange": True, "interchange_lines": "Violet"},
-    {"name": "Okhla Bird Sanctuary", "line": "Magenta", "color": "#E11D48", "lat": 28.5606, "lon": 77.3197, "order": 11, "interchange": False, "interchange_lines": ""},
-    {"name": "Botanical Garden (Magenta)", "line": "Magenta", "color": "#E11D48", "lat": 28.5641, "lon": 77.3342, "order": 12, "interchange": True, "interchange_lines": "Blue"},
-
-    # Airport Express Line
-    {"name": "New Delhi (Airport Express)", "line": "Airport Express", "color": "#F97316", "lat": 28.6431, "lon": 77.2223, "order": 1, "interchange": True, "interchange_lines": "Yellow"},
-    {"name": "Shivaji Stadium", "line": "Airport Express", "color": "#F97316", "lat": 28.6297, "lon": 77.2119, "order": 2, "interchange": False, "interchange_lines": ""},
-    {"name": "Dhaula Kuan", "line": "Airport Express", "color": "#F97316", "lat": 28.5919, "lon": 77.1611, "order": 3, "interchange": True, "interchange_lines": "Pink"},
-    {"name": "Delhi Aerocity", "line": "Airport Express", "color": "#F97316", "lat": 28.5489, "lon": 77.1219, "order": 4, "interchange": False, "interchange_lines": ""},
-    {"name": "IGI Airport T-3", "line": "Airport Express", "color": "#F97316", "lat": 28.5562, "lon": 77.0858, "order": 5, "interchange": False, "interchange_lines": ""},
-    {"name": "Dwarka Sector 21 (Exp)", "line": "Airport Express", "color": "#F97316", "lat": 28.5522, "lon": 77.0583, "order": 6, "interchange": True, "interchange_lines": "Blue"},
-    {"name": "Yashobhoomi Dwarka Sector 25", "line": "Airport Express", "color": "#F97316", "lat": 28.5444, "lon": 77.0264, "order": 7, "interchange": False, "interchange_lines": ""},
-
-    # Rapid Metro Gurugram
-    {"name": "Sikanderpur (Rapid Metro)", "line": "Rapid Metro", "color": "#06B6D4", "lat": 28.4820, "lon": 77.0932, "order": 1, "interchange": True, "interchange_lines": "Yellow"},
-    {"name": "DLF Phase 2", "line": "Rapid Metro", "color": "#06B6D4", "lat": 28.4897, "lon": 77.0886, "order": 2, "interchange": False, "interchange_lines": ""},
-    {"name": "Cyber City (DLF Phase 3)", "line": "Rapid Metro", "color": "#06B6D4", "lat": 28.4967, "lon": 77.0903, "order": 3, "interchange": False, "interchange_lines": ""},
-    {"name": "Moulsari Avenue", "line": "Rapid Metro", "color": "#06B6D4", "lat": 28.5028, "lon": 77.0939, "order": 4, "interchange": False, "interchange_lines": ""},
-    {"name": "Sector 55-56 Gurugram", "line": "Rapid Metro", "color": "#06B6D4", "lat": 28.4231, "lon": 77.1064, "order": 5, "interchange": False, "interchange_lines": ""},
-
-    # Pink Line (Key Ring Corridors)
-    {"name": "Netaji Subhash Place", "line": "Pink", "color": "#EC4899", "lat": 28.6958, "lon": 77.1528, "order": 1, "interchange": True, "interchange_lines": "Red"},
-    {"name": "Punjabi Bagh West", "line": "Pink", "color": "#EC4899", "lat": 28.6658, "lon": 77.1306, "order": 2, "interchange": True, "interchange_lines": "Green"},
-    {"name": "Rajouri Garden (Pink)", "line": "Pink", "color": "#EC4899", "lat": 28.6492, "lon": 77.1226, "order": 3, "interchange": True, "interchange_lines": "Blue"},
-    {"name": "South Campus (Dhaula Kuan)", "line": "Pink", "color": "#EC4899", "lat": 28.5881, "lon": 77.1633, "order": 4, "interchange": True, "interchange_lines": "Airport Express"},
-    {"name": "Lajpat Nagar (Pink)", "line": "Pink", "color": "#EC4899", "lat": 28.5703, "lon": 77.2372, "order": 5, "interchange": True, "interchange_lines": "Violet"},
-    {"name": "Anand Vihar ISBT", "line": "Pink", "color": "#EC4899", "lat": 28.6472, "lon": 77.3156, "order": 6, "interchange": True, "interchange_lines": "Blue"},
-]
+# Complete Delhi NCR Metro Network dataset (matching official DMRC network map)
+DELHI_METRO_STATIONS = get_seed_metro_stations()
 
 DTC_BUS_STOPS = [
     {"stop_id": "DTC_001", "name": "Connaught Place / Shivaji Stadium Terminal", "lat": 28.6298, "lon": 77.2118, "routes": "505, 522, 604, 725, 894", "is_terminal": True},
@@ -171,8 +85,11 @@ def seed_database():
     db = SessionLocal()
 
     try:
-        # 1. Seed Transit Stations
-        if db.query(TransitStation).count() == 0:
+        # 1. Seed or upgrade Transit Stations to canonical DMRC catalog
+        existing_station_count = db.query(TransitStation).count()
+        if existing_station_count != len(DELHI_METRO_STATIONS):
+            if existing_station_count > 0:
+                db.query(TransitStation).delete()
             for s in DELHI_METRO_STATIONS:
                 station = TransitStation(
                     name=s["name"],

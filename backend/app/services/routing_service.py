@@ -785,30 +785,66 @@ class RoutingService:
         # 3. Multimodal Routes (Metro, Bus, Hybrid First/Last Mile)
         # -------------------------------------------------------------
         if req.mode_preference in [TravelModeFilter.ALL, TravelModeFilter.PUBLIC_ONLY, TravelModeFilter.MIXED]:
-            origin_stations = transit_service.find_nearest_stations(db, req.origin_lat, req.origin_lon, max_radius_km=7.5, limit=3)
-            dest_stations = transit_service.find_nearest_stations(db, req.dest_lat, req.dest_lon, max_radius_km=7.5, limit=3)
-            metro_diagnostics["origin_station_candidates"] = len(origin_stations)
-            metro_diagnostics["destination_station_candidates"] = len(dest_stations)
+            def _group_physical_stations(candidates, max_complexes=3):
+                complexes = []
+                by_coord = {}
+                for stat, dist in candidates:
+                    key = (round(float(stat.latitude), 4), round(float(stat.longitude), 4))
+                    if key not in by_coord:
+                        if len(complexes) >= max_complexes:
+                            continue
+                        by_coord[key] = []
+                        complexes.append(by_coord[key])
+                    by_coord[key].append((stat, dist))
+                return complexes
+
+            origin_complexes = _group_physical_stations(
+                transit_service.find_nearest_stations(db, req.origin_lat, req.origin_lon, max_radius_km=7.5, limit=12)
+            )
+            dest_complexes = _group_physical_stations(
+                transit_service.find_nearest_stations(db, req.dest_lat, req.dest_lon, max_radius_km=7.5, limit=12)
+            )
+            origin_stations = [group[0] for group in origin_complexes if group]
+            dest_stations = [group[0] for group in dest_complexes if group]
+            metro_diagnostics["origin_station_candidates"] = len(origin_complexes)
+            metro_diagnostics["destination_station_candidates"] = len(dest_complexes)
             access_geometry_cache = {}
 
-            for o_stat, o_dist in origin_stations:
-                for d_stat, d_dist in dest_stations:
+            for o_group in origin_complexes:
+                for d_group in dest_complexes:
                     metro_diagnostics["station_pairs_considered"] += 1
-                    if o_stat.id == d_stat.id:
-                        metro_diagnostics["same_station_rejected"] += 1
+                    best_pair = None
+                    for o_cand, o_dist_cand in o_group:
+                        for d_cand, d_dist_cand in d_group:
+                            if o_cand.id == d_cand.id or (
+                                o_cand.latitude == d_cand.latitude and o_cand.longitude == d_cand.longitude
+                            ):
+                                continue
+                            candidate_journey = transit_service.plan_metro_journey(
+                                db=db,
+                                start_station=o_cand,
+                                end_station=d_cand,
+                                has_smart_card=req.has_smart_card,
+                                is_off_peak=False
+                            )
+                            if not candidate_journey:
+                                continue
+                            rank = (candidate_journey["interchanges"], candidate_journey["duration_min"])
+                            if best_pair is None or rank < best_pair[0]:
+                                best_pair = (rank, o_cand, o_dist_cand, d_cand, d_dist_cand, candidate_journey)
+
+                    if best_pair is None:
+                        if any(
+                            oc.id == dc.id or (oc.latitude == dc.latitude and oc.longitude == dc.longitude)
+                            for oc, _ in o_group
+                            for dc, _ in d_group
+                        ):
+                            metro_diagnostics["same_station_rejected"] += 1
+                        else:
+                            metro_diagnostics["disconnected_transit_pairs"] += 1
                         continue
 
-                    metro_journey = transit_service.plan_metro_journey(
-                        db=db,
-                        start_station=o_stat,
-                        end_station=d_stat,
-                        has_smart_card=req.has_smart_card,
-                        is_off_peak=False
-                    )
-
-                    if not metro_journey:
-                        metro_diagnostics["disconnected_transit_pairs"] += 1
-                        continue
+                    _, o_stat, o_dist, d_stat, d_dist, metro_journey = best_pair
 
                     metro_segments = metro_journey.get("line_segments", [])
                     boarding_line = metro_segments[0]["line"] if metro_segments else o_stat.line_name

@@ -218,3 +218,94 @@ export interface BusRouteDetail {
   polyline_coordinates: [number, number][];
   live_buses: LiveBusVehicle[];
 }
+
+export interface MetroLineBadge {
+  line_name: string;
+  line_code: string;
+  display_name: string;
+  color: string;
+}
+
+export interface MetroWalkwayInterchange extends MetroLineBadge {
+  station_name: string;
+}
+
+export interface MetroLineSummary {
+  line_code: string;
+  line_name: string;
+  display_name: string;
+  corridor_label: string;
+  color: string;
+  operator: string;
+  frequency_min: string;
+  station_count: number;
+  origin: string;
+  destination: string;
+  interchange_count: number;
+  total_distance_km: number;
+  matched_stations?: string[];
+  stations_preview: string[];
+}
+
+export interface MetroStationStop {
+  sequence: number;
+  name: string;
+  latitude: number;
+  longitude: number;
+  interchanges: MetroLineBadge[];
+  walkway_interchanges?: MetroWalkwayInterchange[];
+  nearby_bus_routes?: string[];
+  is_terminal: boolean;
+}
+
+export interface MetroLineDetail {
+  line_code: string;
+  line_name: string;
+  display_name: string;
+  corridor_label: string;
+  color: string;
+  operator: string;
+  frequency_min: string;
+  total_distance_km: number;
+  estimated_end_to_end_min: number;
+  fares: {
+    standard_slabs: string;
+    smart_card: string;
+    off_peak: string;
+    pass_note: string;
+  };
+  stations: MetroStationStop[];
+  polyline_coordinates: [number, number][];
+}
+
+export interface MetroNetworkLine {
+  line_code: string;
+  line_name: string;
+  display_name: string;
+  color: string;
+  operator: string;
+  station_count: number;
+  total_distance_km: number;
+  polyline_coordinates: [number, number][];
+  stations: {
+    name: string;
+    latitude: number;
+    longitude: number;
+    is_interchange: boolean;
+    is_terminal: boolean;
+  }[];
+}
+
+export interface MetroNetworkHub {
+  name: string;
+  latitude: number;
+  longitude: number;
+  lines: MetroLineBadge[];
+}
+
+export interface MetroNetworkMap {
+  total_lines: number;
+  total_stations: number;
+  lines: MetroNetworkLine[];
+  interchange_hubs: MetroNetworkHub[];
+}

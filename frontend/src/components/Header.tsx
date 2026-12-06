@@ -8,6 +8,7 @@ import {
   WifiOff,
   MapPin,
   Bus,
+  Train,
 } from "lucide-react";
 import { useMobilityStore } from "../store/mobilityStore";
 
@@ -19,6 +20,7 @@ export const Header: React.FC = () => {
     setShowPreferencesModal,
     setShowMetricsModal,
     openBusRouteExplorer,
+    openMetroRouteExplorer,
     liveData,
   } = useMobilityStore();
 
@@ -96,6 +98,16 @@ export const Header: React.FC = () => {
               Clear
             </button>
           </div>
+
+          {/* Metro Route Explorer & Network Map */}
+          <button
+            onClick={() => openMetroRouteExplorer()}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-50 text-blue-700 hover:bg-blue-100 border border-blue-200 text-xs font-semibold transition cursor-pointer"
+            title="Explore Delhi Metro Lines, Station Sequences & Network Map"
+          >
+            <Train className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Metro Routes</span>
+          </button>
 
           {/* Bus Route Explorer (BusPe / One Delhi) */}
           <button
